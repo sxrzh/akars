@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 pub(crate) const BUCKET_AREA_DEPOSIT: f32 = 0.90;
 /// 桶面积比 ≥ 此值 → 进入制动区，降到蠕行速度（避免撞桶）。
 pub(crate) const BUCKET_AREA_BRAKE: f32 = 0.70;
+/// 远距快速趋近速度（面积 < `area_brake * 0.5`）：拿到球后先快速冲向桶，转向 bias 同步按比例放大。
+pub(crate) const BUCKET_APPROACH_SPD_FAR: i32 = 55;
+/// 中距趋近速度（`area_brake * 0.5` ≤ 面积 < `area_brake`）。
 pub(crate) const BUCKET_APPROACH_SPD: i32 = 25;
 /// 制动区（面积 ≥ 0.70）的蠕行速度。
 ///
@@ -53,16 +56,16 @@ pub(crate) const BUCKET_BRAKE_SPD: i32 = 22;
 /// 这条是**护栏不是参数**：不顺配置文件下发，两级速度都按它钳制（见 `approach_speeds`）。
 const MIN_MOVING_SPEED: i32 = 20;
 
-/// 两级趋近速度的加载期归一化。
+/// 三级趋近速度（远距快跑 / 中距趋近 / 近距制动）的加载期归一化。
 ///
 /// 踩过这个坑：参考的制动档 5 映射后只有 15% PWM，车在制动区里根本不动，而面积又不会
 /// 再涨，于是永远卡在 0.70~0.89 —— 场上表现为"靠近桶就站住"。
-/// 这几个值原本用编译期断言锁死（谁调回去都过不了编译）；参数外置到配置文件之后编译期
-/// 看不到取值，所以改成在这里钳制：两档都抬到能推动整车的下限，制动档不超过趋近档。
-fn approach_speeds(cfg: &config::BucketConfig) -> (i32, i32) {
+/// 这里钳制为 `MIN_MOVING_SPEED <= brake <= approach <= far <= 100`。
+fn approach_speeds(cfg: &config::BucketConfig) -> (i32, i32, i32) {
     let approach = cfg.approach_speed.clamp(MIN_MOVING_SPEED, 100);
+    let far = cfg.approach_speed_far.clamp(approach, 100);
     let brake = cfg.brake_speed.clamp(MIN_MOVING_SPEED, approach);
-    (approach, brake)
+    (far, approach, brake)
 }
 
 /// 转向增益：bias = K × 偏差 / 半宽，夹在 ±MAX_BIAS。
@@ -78,10 +81,10 @@ pub(crate) const BUCKET_LOST_FRAMES: i32 = 10;
 pub(crate) const BUCKET_CONFIRM_CNT: i32 = 3;
 /// 放球前的硬刹时长。参考在停车前整段 `motor.brake()`，我们分帧重发。
 pub(crate) const BUCKET_BRAKE_MS: u64 = 350;
-/// 松爪后等舵机走完，再让机械臂归位。
-pub(crate) const BUCKET_DEPOSIT_MS: u64 = 500;
-/// 归位后等一小会儿再回追球，别让底盘在手臂还在摆的时候就起步。
-pub(crate) const BUCKET_HOME_MS: u64 = 100;
+/// 松爪后等舵机走完（`T1000`）并留出落球余量，再检查开角并抬臂合爪。
+pub(crate) const BUCKET_DEPOSIT_MS: u64 = 1200;
+/// 抬臂+合爪收拢等待时长（ms）：与 `grab_move_time_ms=1000` 对齐，确保离开前爪子已完全合拢。
+pub(crate) const BUCKET_HOME_MS: u64 = 1000;
 /// 放完球后的**倒退时长**（ms）。车头此刻几乎贴着桶，不退就直接“原地旋转找球”，
 /// 车身一扫就扫到桶壁。
 ///
@@ -108,8 +111,8 @@ pub(crate) const STALL_KICK_MS: u64 = 250;
 pub(crate) const STALL_COOLDOWN_MS: u64 = 500;
 /// 找桶阶段连续静止多少帧触发脱困助推（~0.6s）。
 const BUCKET_STALL_FRAMES: u16 = 10;
-/// 找桶阶段最长持续时间（ms）：超时仍未确认目标桶则松爪回到追球，避免永久卡死在 `[bucket]`。
-pub(crate) const BUCKET_FIND_TIMEOUT_MS: u64 = 15_000;
+/// 找桶阶段每连续丢失这么多帧（~3s）打印一次色相统计，便于排查光照导致的桶色漏检。
+const BUCKET_FIND_HUE_LOG_FRAMES: i32 = 50;
 /// 默认日志心跳间隔（帧）：即使未开 `AKARS_BUCKET_LOG`，也约每 1.5s 打印一次状态。
 const BUCKET_HEARTBEAT_FRAMES: u16 = 25;
 
@@ -738,26 +741,31 @@ fn uf_find(parent: &mut [i32], mut x: usize) -> usize {
 
 // ── 趋近控制 ──────────────────────────────────────────────────────────────
 
-/// 趋近桶时的两轮速度。照搬参考 `tennis.cpp:424-434`：比例转向 + 中心死区 +
-/// 两级速度。`cx` 与 `half_w` 都在全分辨率坐标系里。`polarity` 来自
-/// `[chassis] turn_reverse`：轮子通道与物理左右反接的底盘用它把差速镜像，
-/// 使修正朝物理上正确的一侧；死区/幅值/速度档与极性无关。
+/// 趋近桶时的两轮速度：比例转向 + 中心死区 + 三级速度（远距快跑 / 中距趋近 / 制动区蠕行）。
+/// `cx` 与 `half_w` 都在全分辨率坐标系里。`polarity` 来自 `[chassis] turn_reverse`：
+/// 轮子通道与物理左右反接的底盘用它把差速镜像，使修正朝物理上正确的一侧；
+/// 死区/幅值/速度档与极性无关。
 fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32) -> (i32, i32) {
     let cfg = config::get().bucket;
-    let (approach_spd, brake_spd) = approach_speeds(&cfg);
+    let (far_spd, approach_spd, brake_spd) = approach_speeds(&cfg);
     let half_w = half_w.max(1);
     let off = cx - half_w;
-    let bias = if off.abs() <= cfg.center_dead_zone {
+    let raw_bias = if off.abs() <= cfg.center_dead_zone {
         0
     } else {
         (cfg.k_turn * off as f32 / half_w as f32) as i32
     };
-    let bias = bias.clamp(-cfg.max_bias, cfg.max_bias) * polarity;
-    let spd = if area_ratio >= cfg.area_brake {
-        brake_spd
+    let far_area = cfg.area_brake * 0.5;
+    let (spd, max_bias) = if area_ratio >= cfg.area_brake {
+        (brake_spd, cfg.max_bias)
+    } else if area_ratio >= far_area {
+        (approach_spd, cfg.max_bias)
     } else {
-        approach_spd
+        // 远距快速档按速度比例放大转向 bias 上限，保持与中距一致的转弯响应，不欠转。
+        let scale = (far_spd as f32 / approach_spd.max(1) as f32).max(1.0);
+        (far_spd, ((cfg.max_bias as f32) * scale).round() as i32)
     };
+    let bias = raw_bias.clamp(-max_bias, max_bias) * polarity;
     ((spd + bias).clamp(-100, 100), (spd - bias).clamp(-100, 100))
 }
 
@@ -822,6 +830,8 @@ pub struct BucketTrack {
     find_started: Option<Instant>,
     /// 阶段内帧计数，用于低频心跳日志。
     phase_frames: u16,
+    /// 放球阶段确认夹爪未完全张开时的重发次数。
+    release_retries: u8,
     /// 画面静止卡滞脱困监测（`Find` 与 `Approaching` 共用）。
     stall: MotionStallKick,
 }
@@ -834,6 +844,7 @@ impl Default for BucketTrack {
             lost: 0,
             find_started: None,
             phase_frames: 0,
+            release_retries: 0,
             stall: MotionStallKick::default(),
         }
     }
@@ -867,6 +878,7 @@ impl BucketTrack {
         self.lost = 0;
         self.find_started = None;
         self.phase_frames = 0;
+        self.release_retries = 0;
         self.stall.reset();
     }
 
@@ -877,6 +889,7 @@ impl BucketTrack {
         self.lost = 0;
         self.find_started = None;
         self.phase_frames = 0;
+        self.release_retries = 0;
         self.stall.reset();
         eprintln!("[bucket] done -> back to chase");
         BucketOutcome::Finished
@@ -907,14 +920,19 @@ impl BucketTrack {
                     motor.brake();
                     return BucketOutcome::Busy;
                 }
-                // 停稳 → 松爪，球落进桶里。
+                // 停稳 → 用完整行程时间张开夹爪，确保球完全落进桶里。
                 motor.standby();
                 arm.release();
+                self.release_retries = 0;
                 self.phase = BucketPhase::DepositRelease {
                     until: now + Duration::from_millis(cfg.deposit_ms),
                 };
                 self.phase_frames = 0;
-                eprintln!("[bucket] deposit: braking done, released ball");
+                eprintln!(
+                    "[bucket] deposit: braking done, opening claw to {:.0}° ({}ms)",
+                    config::get().arm.id2_angle_open,
+                    cfg.deposit_ms
+                );
                 BucketOutcome::Busy
             }
 
@@ -923,14 +941,35 @@ impl BucketTrack {
                 if now < until {
                     return BucketOutcome::Busy;
                 }
-                arm.grab_pos();
+                // 读回夹爪实测角度校验是否真的张开到位；若仍被卡住/丢包则补发松爪，绝不夹着球退回。
+                let arm_cfg = config::get().arm;
+                if let Some(angle) = arm.claw_angle_deg() {
+                    let min_open = (arm_cfg.id2_angle_open - 30.0).max(arm_cfg.id2_angle_close);
+                    if angle < min_open && self.release_retries < 2 {
+                        self.release_retries += 1;
+                        eprintln!(
+                            "[bucket] deposit: claw only at {angle:.0}° (< {min_open:.0}°), resending release ({}/2)",
+                            self.release_retries
+                        );
+                        arm.release();
+                        self.phase = BucketPhase::DepositRelease {
+                            until: now + Duration::from_millis(cfg.deposit_ms),
+                        };
+                        self.phase_frames = 0;
+                        return BucketOutcome::Busy;
+                    }
+                    eprintln!(
+                        "[bucket] deposit: claw opened to {angle:.0}° (target {:.0}°) -> lifting arm and tucking claw",
+                        arm_cfg.id2_angle_open
+                    );
+                } else {
+                    eprintln!("[bucket] deposit: release wait done -> lifting arm and tucking claw");
+                }
+                arm.tuck_pos();
                 self.phase = BucketPhase::DepositHome {
                     until: now + Duration::from_millis(cfg.home_ms),
                 };
                 self.phase_frames = 0;
-                if verbose {
-                    eprintln!("[bucket] deposit: arm homing");
-                }
                 BucketOutcome::Busy
             }
 
@@ -939,15 +978,15 @@ impl BucketTrack {
                 if now < until {
                     return BucketOutcome::Busy;
                 }
-                // 球已落进桶,车头还贴着桶壁:先倒一小段再交还追球。不然下一步
-                // “没看到球 → 原地旋转搜索”就在桶鼻子上打转,车身扫过去就蹭上了。
+                // 球已落进桶、爪子已收拢：先倒退离开桶沿再交还追球。
                 match deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
                     Some(phase) => {
                         self.phase = phase;
                         self.phase_frames = 0;
-                        if verbose {
-                            eprintln!("[bucket] deposit: backing off");
-                        }
+                        eprintln!(
+                            "[bucket] deposit: backing off {}ms",
+                            cfg.deposit_backoff_ms
+                        );
                     }
                     None => return self.finish(),
                 }
@@ -956,10 +995,17 @@ impl BucketTrack {
 
             BucketPhase::Backoff { until } => {
                 self.stall.reset();
-                // 只求离开桶:整段保持倒车速度,到点刹车交还追球。按帧定时,
-                // 差一帧的位移无所谓 —— 这里不需要抓球后退脉冲那种“退准”。
+                // 离开桶沿：用至少 34% 实效 PWM 的脱困速度直线倒车，确保真正拉开与桶的距离再原地旋转。
                 if now < until {
-                    motor.backward(config::get().chassis.backward_speed);
+                    let base = config::get().chassis.backward_speed;
+                    let spd = motor.breakaway_speed(base, BREAKAWAY_TARGET_PWM);
+                    motor.backward(spd);
+                    if self.phase_frames == 1 || verbose {
+                        eprintln!(
+                            "[bucket] backoff: speed={spd} (pwm={}%)",
+                            motor.effective_pwm(spd)
+                        );
+                    }
                     return BucketOutcome::Busy;
                 }
                 motor.brake();
@@ -969,17 +1015,6 @@ impl BucketTrack {
 
             BucketPhase::Find => {
                 let started = *self.find_started.get_or_insert(now);
-                if now.saturating_duration_since(started)
-                    >= Duration::from_millis(BUCKET_FIND_TIMEOUT_MS)
-                {
-                    eprintln!(
-                        "[bucket] find timed out after {}ms -> releasing ball and returning to chase",
-                        BUCKET_FIND_TIMEOUT_MS
-                    );
-                    motor.standby();
-                    arm.grab_pos();
-                    return self.finish();
-                }
                 match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
                     Some(r) => {
                         self.confirm += 1;
@@ -1026,7 +1061,17 @@ impl BucketTrack {
                             );
                         }
                         motor.drive(p * spd, -p * spd);
-                        if verbose || heartbeat {
+                        if self.lost % BUCKET_FIND_HUE_LOG_FRAMES == 0 {
+                            if let Some((h, s, v, n)) =
+                                bucket_color_stats(frame.pixels, width, height, planar)
+                            {
+                                eprintln!(
+                                    "[bucket] find: still searching ({}ms, lost={}) color_stats mean H={h} S={s} V={v} px={n}",
+                                    now.saturating_duration_since(started).as_millis(),
+                                    self.lost
+                                );
+                            }
+                        } else if verbose || heartbeat {
                             eprintln!(
                                 "[bucket] find: searching right spd={spd} lost={} elapsed={}ms",
                                 self.lost,
@@ -1539,39 +1584,68 @@ mod tests {
     #[test]
     fn approach_holds_a_dead_zone_and_clamps_the_bias() {
         let half = W / 2; // 320
+        let far = config::BucketConfig::default().approach_speed_far; // 55
+        // 远距(area=0.1 < 0.70*0.5): 速度=far(55), bias 上限按 55/25=2.2x 同步放大到 18。
         // 死区内不动舵:off = cx - 320
-        assert_eq!(bucket_approach_command(0.1, half, half, 1), (25, 25));
-        assert_eq!(bucket_approach_command(0.1, half + 15, half, 1), (25, 25));
-        // 出死区:比例转向
-        assert_eq!(bucket_approach_command(0.1, half + 16, half, 1), (26, 24));
-        // 偏到底:bias 夹在 ±8
-        assert_eq!(bucket_approach_command(0.1, W, half, 1), (33, 17));
-        assert_eq!(bucket_approach_command(0.1, 0, half, 1), (17, 33));
+        assert_eq!(bucket_approach_command(0.1, half, half, 1), (far, far));
+        assert_eq!(bucket_approach_command(0.1, half + 15, half, 1), (far, far));
+        // 出死区:比例转向(20*16/320 = 1)
+        assert_eq!(
+            bucket_approach_command(0.1, half + 16, half, 1),
+            (far + 1, far - 1)
+        );
+        // 偏到底:bias 夹在 ±18 (8 * 55/25 = 17.6 -> 18)
+        assert_eq!(
+            bucket_approach_command(0.1, W, half, 1),
+            (far + 18, far - 18)
+        );
+        assert_eq!(
+            bucket_approach_command(0.1, 0, half, 1),
+            (far - 18, far + 18)
+        );
+
+        // 中距(area=0.50, 在 [0.35, 0.70) 内): 速度=25, bias 夹在 ±8。
+        assert_eq!(bucket_approach_command(0.50, half, half, 1), (25, 25));
+        assert_eq!(bucket_approach_command(0.50, half + 16, half, 1), (26, 24));
+        assert_eq!(bucket_approach_command(0.50, W, half, 1), (33, 17));
+        assert_eq!(bucket_approach_command(0.50, 0, half, 1), (17, 33));
     }
 
-    /// 两级趋近速度的护栏:低于"推得动整车"下限的取值被抬到下限,制动档不超过
-    /// 趋近档 —— 否则制动区里车原地不动,面积不再涨,永远卡在 area_brake~area_deposit。
+    /// 三级趋近速度的护栏:低于"推得动整车"下限的取值被抬到下限,且满足
+    /// `MIN_MOVING_SPEED <= brake <= approach <= far <= 100`。
     #[test]
     fn approach_speeds_clamp_to_the_moving_threshold() {
-        let mut cfg = config::BucketConfig::default();
-        // 参考的制动档 5:抬到下限,但仍不高于趋近档。
-        cfg.approach_speed = 25;
-        cfg.brake_speed = 5;
-        assert_eq!(approach_speeds(&cfg), (25, MIN_MOVING_SPEED));
+        let mut cfg = config::BucketConfig {
+            approach_speed: 25,
+            brake_speed: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            approach_speeds(&cfg),
+            (cfg.approach_speed_far, 25, MIN_MOVING_SPEED)
+        );
 
-        // 连趋近档都低于下限:两档一起抬到下限。
+        // 连趋近档都低于下限:三档一起抬到合法区间。
         cfg.approach_speed = 10;
+        cfg.approach_speed_far = 8;
         cfg.brake_speed = 22;
-        assert_eq!(approach_speeds(&cfg), (MIN_MOVING_SPEED, MIN_MOVING_SPEED));
+        assert_eq!(
+            approach_speeds(&cfg),
+            (MIN_MOVING_SPEED, MIN_MOVING_SPEED, MIN_MOVING_SPEED)
+        );
 
-        // 制动档反而比趋近档快:压回趋近档(两级退化成一级,至少不会越靠近越快)。
+        // 制动档反而比趋近档快:压回趋近档。
         cfg.approach_speed = 30;
+        cfg.approach_speed_far = 60;
         cfg.brake_speed = 40;
-        assert_eq!(approach_speeds(&cfg), (30, 30));
+        assert_eq!(approach_speeds(&cfg), (60, 30, 30));
 
         // 默认值原样通过 —— 护栏不应悄悄改掉标定值。
         let d = config::BucketConfig::default();
-        assert_eq!((d.approach_speed, d.brake_speed), approach_speeds(&d));
+        assert_eq!(
+            (d.approach_speed_far, d.approach_speed, d.brake_speed),
+            approach_speeds(&d)
+        );
     }
 
     /// `[chassis] turn_reverse` 的极性只镜像差速修正，死区/幅值/速度档不变，
@@ -1579,12 +1653,22 @@ mod tests {
     #[test]
     fn approach_mirrors_only_the_bias_with_turn_polarity() {
         let half = W / 2; // 320
+        let far = config::BucketConfig::default().approach_speed_far;
         // 死区内：直行不受极性影响。
-        assert_eq!(bucket_approach_command(0.1, half + 15, half, -1), (25, 25));
+        assert_eq!(bucket_approach_command(0.1, half + 15, half, -1), (far, far));
         // 出死区：两轮目标镜像，修正幅值不变。
-        assert_eq!(bucket_approach_command(0.1, half + 16, half, -1), (24, 26));
-        assert_eq!(bucket_approach_command(0.1, W, half, -1), (17, 33));
-        assert_eq!(bucket_approach_command(0.1, 0, half, -1), (33, 17));
+        assert_eq!(
+            bucket_approach_command(0.1, half + 16, half, -1),
+            (far - 1, far + 1)
+        );
+        assert_eq!(
+            bucket_approach_command(0.1, W, half, -1),
+            (far - 18, far + 18)
+        );
+        assert_eq!(
+            bucket_approach_command(0.1, 0, half, -1),
+            (far + 18, far - 18)
+        );
         // 制动区同样只镜像方向，不拆速度档。
         assert_eq!(
             bucket_approach_command(0.80, half + 160, half, -1),
@@ -1833,23 +1917,25 @@ mod tests {
         assert_eq!(rig.track.phase(), BucketPhase::Idle);
     }
 
+    /// 夹着球找桶期间绝不能中途超时退回追球(否则会夹着球不放就去原地转找下一个球),
+    /// 即使持续超过 60 秒未看到桶也必须保持 Busy 留在 Find 阶段直到找到桶。
     #[test]
-    fn find_times_out_and_returns_to_chase() {
+    fn find_stays_active_holding_ball_until_bucket_found() {
         let mut rig = Rig::new();
         let t0 = Instant::now();
         rig.track.start();
         let blank = no_bucket_frame();
         assert_eq!(rig.step(&blank, t0), BucketOutcome::Busy);
         assert_eq!(
-            rig.step(&blank, t0 + Duration::from_millis(BUCKET_FIND_TIMEOUT_MS - 100)),
+            rig.step(&blank, t0 + Duration::from_secs(30)),
+            BucketOutcome::Busy
+        );
+        assert_eq!(
+            rig.step(&blank, t0 + Duration::from_secs(60)),
             BucketOutcome::Busy
         );
         assert!(rig.track.is_active());
-        assert_eq!(
-            rig.step(&blank, t0 + Duration::from_millis(BUCKET_FIND_TIMEOUT_MS)),
-            BucketOutcome::Finished
-        );
-        assert!(!rig.track.is_active());
+        assert_eq!(rig.track.phase(), BucketPhase::Find);
     }
 
     #[test]

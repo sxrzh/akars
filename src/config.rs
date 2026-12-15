@@ -18,7 +18,8 @@ use crate::arm::{
     STARTUP_CLAW_CYCLES, STARTUP_CLAW_HOLD_MS,
 };
 use crate::bucket::{
-    BUCKET_APPROACH_SPD, BUCKET_AREA_BRAKE, BUCKET_AREA_DEPOSIT, BUCKET_BRAKE_MS, BUCKET_BRAKE_SPD,
+    BUCKET_APPROACH_SPD, BUCKET_APPROACH_SPD_FAR, BUCKET_AREA_BRAKE, BUCKET_AREA_DEPOSIT,
+    BUCKET_BRAKE_MS, BUCKET_BRAKE_SPD,
     BUCKET_CENTER_DEAD_ZONE, BUCKET_CONFIRM_CNT, BUCKET_DEPOSIT_BACKOFF_MS, BUCKET_DEPOSIT_MS,
     BUCKET_HOME_MS, BUCKET_K_TURN, BUCKET_LOST_FRAMES, BUCKET_MAX_BIAS, BUCKET_MIN_AREA_FULLRES,
     BUCKET_SEARCH_SPD,
@@ -237,7 +238,9 @@ pub struct BucketConfig {
     pub lost_frames: i32,
     /// 找不到桶时原地旋转搜索的速度。
     pub search_speed: i32,
-    /// 趋近速度(远方一档)。
+    /// 趋近速度(远距快速档,面积 `< area_brake * 0.5`)。
+    pub approach_speed_far: i32,
+    /// 趋近速度(中距档)。
     pub approach_speed: i32,
     /// 制动区(面积 ≥ area_brake)的蠕行速度。须高于“下单但车不动”的下限,且不高于
     /// approach_speed;加载时会被钳到合法区间(见 bucket.rs 的 `approach_speeds`)。
@@ -273,6 +276,7 @@ impl Default for BucketConfig {
             confirm_frames: BUCKET_CONFIRM_CNT,
             lost_frames: BUCKET_LOST_FRAMES,
             search_speed: BUCKET_SEARCH_SPD,
+            approach_speed_far: BUCKET_APPROACH_SPD_FAR,
             approach_speed: BUCKET_APPROACH_SPD,
             brake_speed: BUCKET_BRAKE_SPD,
             area_brake: BUCKET_AREA_BRAKE,
@@ -563,5 +567,8 @@ turn_pulse_speed = 33
         assert_eq!(example.arm.startup_claw_hold_ms, 1000);
         assert_eq!(example.grab.pre_grab_claw_cycles, 0);
         assert_eq!(example.grab.pre_grab_claw_hold_ms, 1000);
+        assert_eq!(example.bucket.approach_speed_far, 55);
+        assert_eq!(example.bucket.deposit_ms, 1200);
+        assert_eq!(example.bucket.home_ms, 1000);
     }
 }

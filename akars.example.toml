@@ -92,16 +92,17 @@ min_area_fullres = 1000        # 连通域最小面积(全分辨率像素数)
 confirm_frames = 3             # 连续看到桶多少帧才确认(防抖)
 lost_frames = 10               # 趋近中连续丢多少帧 → 退回搜索
 search_speed = 24              # 找不到桶时原地旋转速度(不能低于推得动整车的下限)
-approach_speed = 25            # 趋近速度(远方一档)
+approach_speed_far = 55        # 趋近速度(远距快速档,面积 < area_brake×0.5;转向 bias 按比例同步放大)
+approach_speed = 25            # 趋近速度(中距档)
 brake_speed = 22               # 制动区(面积 ≥ area_brake)的蠕行速度:须 ≥ 20 且 ≤ approach_speed
 area_brake = 0.70              # 桶面积比 ≥ 此值 → 进制动区,降到蠕行速度
 area_deposit = 0.90            # 桶面积比 ≥ 此值 → 够近,停车放球
 k_turn = 20.0                  # 比例转向增益:bias = k_turn × 偏差 / 半宽
 max_bias = 8                   # 转向 bias 上限(单轮加减的最大幅值)
-center_dead_zone = 15          # 中心死区(全分辨率像素),桶大目标不需要亚像素对准
+center_dead_zone = 15          # 中心死区(全分辨率像素),桶大目标不需要亚像素级对准
 brake_ms = 350                 # 放球前硬刹时长(墙钟定时,停稳后再松爪)
-deposit_ms = 500               # 松爪后等舵机走完,再让机械臂归位
-home_ms = 100                  # 归位后回追球前的等待
+deposit_ms = 1200              # 松爪后等舵机走完并落球(校验开角到位后再抬臂合爪)
+home_ms = 1000                 # 抬臂+合爪收拢等待时长(与 grab_move_time_ms 对齐,确保离开前爪子已合拢)
 deposit_backoff_ms = 300       # 放完球先倒这一小段再回追球(车头贴着桶,原地旋转会蹭到桶壁);只求退开、不求停准,速度用 [chassis] backward_speed;0 = 不退
 
 # ── 电机映射:PWM 缩放与死区下限(ppr/pwm_freq 随 CMD_CONFIG 下发) ──

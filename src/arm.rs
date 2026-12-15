@@ -185,6 +185,25 @@ impl Arm {
         self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
     }
 
+    /// 读回夹爪当前角度(度);读不到或关闭 `grab_verify` 时返回 `None`。
+    pub fn claw_angle_deg(&mut self) -> Option<f32> {
+        let a = config::get().arm;
+        self.read_pulse(CLAW_SERVO_ID)
+            .map(|pulse| pulse_to_angle(pulse, &a))
+    }
+
+    /// 放球后收拢姿态:机械臂抬到待机高位并合拢夹爪(缩小车头前伸宽度),
+    /// 防止倒车脱离和原地旋转找球时张开的爪子勾住桶沿。
+    /// 使用与 `arm.grab()` 相同的 `grab_move_time_ms`,确保舵机完整走完行程。
+    /// 下一次抓球时 `arm.grab()` 会自动重新张开夹爪。
+    pub fn tuck_pos(&mut self) {
+        let a = config::get().arm;
+        let move_ms = a.grab_move_time_ms;
+        self.set_angle(0, a.servo0_ready, move_ms);
+        self.set_angle(1, a.servo1_ready, move_ms);
+        self.set_angle(2, a.id2_angle_close, move_ms);
+    }
+
     pub fn grab_pos(&mut self) {
         let a = config::get().arm;
         self.set_angle(0, a.servo0_ready, a.grab_move_time_ms);
