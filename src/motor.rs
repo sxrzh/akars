@@ -111,6 +111,15 @@ impl Motor {
         }
     }
 
+    #[cfg(test)]
+    pub fn mock_with_scale(speed_scale: i32, min_speed: i32) -> Self {
+        Self {
+            port: None,
+            speed_scale,
+            min_speed,
+        }
+    }
+
     pub fn forward(&mut self, speed: i32) {
         self.drive(speed, speed);
     }

@@ -79,12 +79,18 @@ pub(crate) const BUCKET_SEARCH_SPD: i32 = 24;
 pub(crate) const BUCKET_LOST_FRAMES: i32 = 10;
 /// 连续多少帧看到桶 → 确认（防抖）。
 pub(crate) const BUCKET_CONFIRM_CNT: i32 = 3;
-/// 放球前的硬刹时长。参考在停车前整段 `motor.brake()`，我们分帧重发。
-pub(crate) const BUCKET_BRAKE_MS: u64 = 350;
-/// 松爪后等舵机走完（`T1000`）并留出落球余量，再检查开角并抬臂合爪。
-pub(crate) const BUCKET_DEPOSIT_MS: u64 = 1200;
-/// 抬臂+合爪收拢等待时长（ms）：与 `grab_move_time_ms=1000` 对齐，确保离开前爪子已完全合拢。
-pub(crate) const BUCKET_HOME_MS: u64 = 1000;
+/// 放球前的硬刹时长（ms）：低速蠕行靠桶后短刹停稳即可，避免在桶前空等浪费时间。
+pub(crate) const BUCKET_BRAKE_MS: u64 = 200;
+/// 放球/抬臂/合爪单步舵机运动时长（ms）：给足可靠力矩走完行程，避免半途被抬臂打断夹着球退回。
+const BUCKET_DEPOSIT_MOVE_MS: i32 = 900;
+/// 松爪后允许开始轮询 `#002PRAD!` 提前进抬臂的最短真实墙钟等待（ms）。
+const BUCKET_DEPOSIT_RELEASE_MIN_MS: u64 = 550;
+/// 抬臂后允许开始轮询 `#001PRAD!` 提前进合爪+倒车的最短真实墙钟等待（ms）。
+const BUCKET_DEPOSIT_LIFT_MIN_MS: u64 = 450;
+/// 松爪放球阶段的最长等待上限（ms）：正常 ≥550ms 后一旦实测夹爪张开到位即刻提前进入抬臂。
+pub(crate) const BUCKET_DEPOSIT_MS: u64 = 950;
+/// 抬臂出桶阶段的最长等待上限（ms）：正常 ≥450ms 后一旦实测舵机1抬到位即刻提前合爪并倒车。
+pub(crate) const BUCKET_HOME_MS: u64 = 900;
 /// 放完球后的**倒退时长**（ms）。车头此刻几乎贴着桶，不退就直接“原地旋转找球”，
 /// 车身一扫就扫到桶壁。
 ///
@@ -178,6 +184,16 @@ pub(crate) struct MotionStallKick {
 impl MotionStallKick {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// 外部观测量(如追球 EMA 面积)确认底盘仍在移动时,清零亮度静止帧计数,防止纯色地面误判。
+    pub(crate) fn clear_stall_count(&mut self) {
+        self.stall_frames = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_kicking(&self) -> bool {
+        self.kick_until.is_some()
     }
 
     /// 推进一帧静止检测；若连续 `frames_trigger` 帧画面几乎未动，返回助推速度。
@@ -810,9 +826,18 @@ pub enum BucketPhase {
     Approaching,
     /// 够近，硬刹 350ms（参考在停车前整段 brake）。
     Braking { until: Instant },
-    /// 已松爪，等舵机走完再把机械臂归位。
-    DepositRelease { until: Instant },
-    /// 机械臂归位中，之后放球尾部结束。
+    /// 已松爪，等舵机走完并落球，再抬臂出桶（按真实墙钟 `started` 门控轮询，绝不在半途打断）。
+    DepositRelease {
+        started: Instant,
+        until: Instant,
+    },
+    /// 仅抬臂出桶（保持爪子张开，并用 `#001PRAD!` 确认舵机1已抬到位，防止爪子卡在桶里）。
+    DepositLift {
+        started: Instant,
+        until: Instant,
+        release_confirmed: bool,
+    },
+    /// 机械臂已抬出桶口后闭合夹爪收拢轮廓，之后倒退脱离。
     DepositHome { until: Instant },
     /// 归位后倒退一小段，把车头从桶边挪开，然后交还追球。
     Backoff { until: Instant },
@@ -826,12 +851,14 @@ pub struct BucketTrack {
     confirm: i32,
     /// 连续看不到桶的帧数（趋近中用它决定退回搜索）。
     lost: i32,
-    /// `Find` 阶段首次进入的时刻；超时仍未找到桶则松爪回追球。
+    /// `Find` 阶段首次进入的时刻。
     find_started: Option<Instant>,
     /// 阶段内帧计数，用于低频心跳日志。
     phase_frames: u16,
     /// 放球阶段确认夹爪未完全张开时的重发次数。
     release_retries: u8,
+    /// 抬臂出桶阶段确认舵机1未到位时的重发次数。
+    lift_retries: u8,
     /// 画面静止卡滞脱困监测（`Find` 与 `Approaching` 共用）。
     stall: MotionStallKick,
 }
@@ -845,6 +872,7 @@ impl Default for BucketTrack {
             find_started: None,
             phase_frames: 0,
             release_retries: 0,
+            lift_retries: 0,
             stall: MotionStallKick::default(),
         }
     }
@@ -879,6 +907,7 @@ impl BucketTrack {
         self.find_started = None;
         self.phase_frames = 0;
         self.release_retries = 0;
+        self.lift_retries = 0;
         self.stall.reset();
     }
 
@@ -890,6 +919,7 @@ impl BucketTrack {
         self.find_started = None;
         self.phase_frames = 0;
         self.release_retries = 0;
+        self.lift_retries = 0;
         self.stall.reset();
         eprintln!("[bucket] done -> back to chase");
         BucketOutcome::Finished
@@ -920,56 +950,175 @@ impl BucketTrack {
                     motor.brake();
                     return BucketOutcome::Busy;
                 }
-                // 停稳 → 用完整行程时间张开夹爪，确保球完全落进桶里。
+                // 停稳 → 立即张开夹爪（600ms 行程，配合提前开角检测缩短桶前等待）。
                 motor.standby();
-                arm.release();
+                arm.release_timed(BUCKET_DEPOSIT_MOVE_MS);
                 self.release_retries = 0;
                 self.phase = BucketPhase::DepositRelease {
+                    started: now,
                     until: now + Duration::from_millis(cfg.deposit_ms),
                 };
                 self.phase_frames = 0;
                 eprintln!(
                     "[bucket] deposit: braking done, opening claw to {:.0}° ({}ms)",
                     config::get().arm.id2_angle_open,
-                    cfg.deposit_ms
+                    BUCKET_DEPOSIT_MOVE_MS
                 );
                 BucketOutcome::Busy
             }
 
-            BucketPhase::DepositRelease { until } => {
+            BucketPhase::DepositRelease { started, until } => {
                 motor.standby();
-                if now < until {
+                let elapsed = now.saturating_duration_since(started);
+                let poll_ready = elapsed >= Duration::from_millis(BUCKET_DEPOSIT_RELEASE_MIN_MS);
+                if now < until && !poll_ready {
                     return BucketOutcome::Busy;
                 }
-                // 读回夹爪实测角度校验是否真的张开到位；若仍被卡住/丢包则补发松爪，绝不夹着球退回。
+                // 过了最短 550ms 真实墙钟后再读回夹爪实测开角：
+                // 判据收紧到 `id2_angle_open - 15°`（如 125°，远高于持球角 ~65-110°），
+                // 防止爪子尚未张开或刚微松就提前抬臂、把球夹着带回再合爪倒车。
                 let arm_cfg = config::get().arm;
+                let mut release_confirmed = true;
                 if let Some(angle) = arm.claw_angle_deg() {
-                    let min_open = (arm_cfg.id2_angle_open - 30.0).max(arm_cfg.id2_angle_close);
-                    if angle < min_open && self.release_retries < 2 {
-                        self.release_retries += 1;
+                    let min_open = (arm_cfg.id2_angle_open - 15.0).max(arm_cfg.id2_angle_close);
+                    if angle < min_open {
+                        if now >= until {
+                            if self.release_retries < 2 {
+                                self.release_retries += 1;
+                                eprintln!(
+                                    "[bucket] deposit: claw only at {angle:.0}° (< {min_open:.0}°) after {}ms, resending release ({}/2)",
+                                    elapsed.as_millis(),
+                                    self.release_retries
+                                );
+                                arm.release_timed(BUCKET_DEPOSIT_MOVE_MS);
+                                self.phase = BucketPhase::DepositRelease {
+                                    started: now,
+                                    until: now + Duration::from_millis(cfg.deposit_ms),
+                                };
+                                self.phase_frames = 0;
+                                return BucketOutcome::Busy;
+                            }
+                            eprintln!(
+                                "[bucket] deposit: claw still at {angle:.0}° after retries ({}ms) -> lifting arm without closing claw",
+                                elapsed.as_millis()
+                            );
+                            release_confirmed = false;
+                        } else {
+                            return BucketOutcome::Busy;
+                        }
+                    } else {
                         eprintln!(
-                            "[bucket] deposit: claw only at {angle:.0}° (< {min_open:.0}°), resending release ({}/2)",
-                            self.release_retries
+                            "[bucket] deposit: claw opened to {angle:.0}° (target {:.0}°, {}ms) -> lifting arm",
+                            arm_cfg.id2_angle_open,
+                            elapsed.as_millis()
                         );
-                        arm.release();
-                        self.phase = BucketPhase::DepositRelease {
-                            until: now + Duration::from_millis(cfg.deposit_ms),
-                        };
-                        self.phase_frames = 0;
-                        return BucketOutcome::Busy;
                     }
-                    eprintln!(
-                        "[bucket] deposit: claw opened to {angle:.0}° (target {:.0}°) -> lifting arm and tucking claw",
-                        arm_cfg.id2_angle_open
-                    );
+                } else if now < until {
+                    return BucketOutcome::Busy;
                 } else {
-                    eprintln!("[bucket] deposit: release wait done -> lifting arm and tucking claw");
+                    eprintln!(
+                        "[bucket] deposit: release wait done ({}ms) -> lifting arm",
+                        elapsed.as_millis()
+                    );
                 }
-                arm.tuck_pos();
-                self.phase = BucketPhase::DepositHome {
+                // 先仅抬臂出桶（保持爪子张开），避免爪子仍在桶内时闭爪/倒车卡住桶沿。
+                arm.lift_arm_only_timed(BUCKET_DEPOSIT_MOVE_MS);
+                self.lift_retries = 0;
+                self.phase = BucketPhase::DepositLift {
+                    started: now,
                     until: now + Duration::from_millis(cfg.home_ms),
+                    release_confirmed,
                 };
                 self.phase_frames = 0;
+                eprintln!(
+                    "[bucket] deposit: lifting arm out of bucket (servo1->{:.0}°, {}ms)",
+                    arm_cfg.servo1_ready, BUCKET_DEPOSIT_MOVE_MS
+                );
+                BucketOutcome::Busy
+            }
+
+            BucketPhase::DepositLift {
+                started,
+                until,
+                release_confirmed,
+            } => {
+                motor.standby();
+                let elapsed = now.saturating_duration_since(started);
+                let poll_ready = elapsed >= Duration::from_millis(BUCKET_DEPOSIT_LIFT_MIN_MS);
+                if now < until && !poll_ready {
+                    return BucketOutcome::Busy;
+                }
+                // 用 #001PRAD! 确认舵机1确实已抬出桶口：到位即刻提前进入合爪+倒车，未到位则补发抬臂。
+                let arm_cfg = config::get().arm;
+                if let Some(angle) = arm.arm_lift_angle_deg() {
+                    if (angle - arm_cfg.servo1_ready).abs() > 25.0 {
+                        if now >= until {
+                            if self.lift_retries < 2 {
+                                self.lift_retries += 1;
+                                eprintln!(
+                                    "[bucket] deposit: arm still low (servo1={angle:.0}°, target {:.0}°) after {}ms, retrying lift ({}/2)",
+                                    arm_cfg.servo1_ready,
+                                    elapsed.as_millis(),
+                                    self.lift_retries
+                                );
+                                arm.lift_arm_only_timed(BUCKET_DEPOSIT_MOVE_MS);
+                                self.phase = BucketPhase::DepositLift {
+                                    started: now,
+                                    until: now + Duration::from_millis(cfg.home_ms),
+                                    release_confirmed,
+                                };
+                                self.phase_frames = 0;
+                                return BucketOutcome::Busy;
+                            }
+                            eprintln!(
+                                "[bucket] deposit: servo1 still at {angle:.0}° after retries ({}ms)",
+                                elapsed.as_millis()
+                            );
+                        } else {
+                            return BucketOutcome::Busy;
+                        }
+                    } else {
+                        eprintln!(
+                            "[bucket] deposit: arm lift confirmed (servo1={angle:.0}°, target {:.0}°, {}ms)",
+                            arm_cfg.servo1_ready,
+                            elapsed.as_millis()
+                        );
+                    }
+                } else if now < until {
+                    return BucketOutcome::Busy;
+                } else {
+                    eprintln!(
+                        "[bucket] deposit: arm lift done ({}ms)",
+                        elapsed.as_millis()
+                    );
+                }
+                // 手臂已抬出桶口：仅当松爪确认成功时并行合爪+直线倒车；若松爪未确认则保持张爪，绝不把未落的球重新夹紧。
+                if release_confirmed {
+                    arm.close_claw_timed(BUCKET_DEPOSIT_MOVE_MS);
+                }
+                match deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
+                    Some(phase) => {
+                        self.phase = phase;
+                        self.phase_frames = 0;
+                        if release_confirmed {
+                            eprintln!(
+                                "[bucket] deposit: closing claw while backing off {}ms",
+                                cfg.deposit_backoff_ms
+                            );
+                        } else {
+                            eprintln!(
+                                "[bucket] deposit: keeping claw open while backing off {}ms",
+                                cfg.deposit_backoff_ms
+                            );
+                        }
+                    }
+                    None => {
+                        self.phase = BucketPhase::DepositHome {
+                            until: now + Duration::from_millis(cfg.home_ms),
+                        };
+                        self.phase_frames = 0;
+                    }
+                }
                 BucketOutcome::Busy
             }
 
@@ -978,7 +1127,6 @@ impl BucketTrack {
                 if now < until {
                     return BucketOutcome::Busy;
                 }
-                // 球已落进桶、爪子已收拢：先倒退离开桶沿再交还追球。
                 match deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
                     Some(phase) => {
                         self.phase = phase;
@@ -1151,10 +1299,12 @@ impl BucketTrack {
                                 (base_l, base_r)
                             };
                             motor.drive(l, rr);
-                            if verbose || heartbeat {
+                            if verbose || heartbeat || self.phase_frames.is_multiple_of(8) {
                                 eprintln!(
-                                    "[bucket] approach area={:.3} cx={} off={} L={} R={}",
+                                    "[bucket] approach area={:.3} box=({}x{}) cx={} off={} L={} R={}",
                                     r.area_ratio,
+                                    r.w,
+                                    r.h,
                                     r.cx,
                                     r.cx - width / 2,
                                     l,
@@ -1852,24 +2002,56 @@ mod tests {
         // 刹完 → 松爪。
         let t1 = until;
         rig.step(&bucket_frame(), t1);
-        let BucketPhase::DepositRelease { until: t2 } = rig.track.phase() else {
+        let BucketPhase::DepositRelease {
+            started: s1,
+            until: t2,
+        } = rig.track.phase()
+        else {
             panic!("期望 DepositRelease,实得 {:?}", rig.track.phase());
         };
+        assert_eq!(s1, t1);
         assert_eq!(t2 - t1, Duration::from_millis(BUCKET_DEPOSIT_MS));
 
-        // 松爪等够 → 归位。
-        rig.step(&bucket_frame(), t2);
-        let BucketPhase::DepositHome { until: t3 } = rig.track.phase() else {
-            panic!("期望 DepositHome,实得 {:?}", rig.track.phase());
-        };
-        assert_eq!(t3 - t2, Duration::from_millis(BUCKET_HOME_MS));
+        // 松爪未满最短真实墙钟等待前，连续多帧也不得提前进入抬臂。
+        for step_ms in (50..BUCKET_DEPOSIT_RELEASE_MIN_MS).step_by(50) {
+            rig.step(&bucket_frame(), t1 + Duration::from_millis(step_ms));
+            assert!(
+                matches!(rig.track.phase(), BucketPhase::DepositRelease { .. }),
+                "松爪仅 {}ms 不应提前进入抬臂",
+                step_ms
+            );
+        }
 
-        // 归位等够 → 倒退一小段(按帧定时,和其它段同一套写法)。
-        rig.step(&bucket_frame(), t3);
+        // 松爪等够 → 先仅抬臂出桶。
+        rig.step(&bucket_frame(), t2);
+        let BucketPhase::DepositLift {
+            started: s_lift,
+            until: t_lift,
+            release_confirmed,
+        } = rig.track.phase()
+        else {
+            panic!("期望 DepositLift,实得 {:?}", rig.track.phase());
+        };
+        assert_eq!(s_lift, t2);
+        assert!(release_confirmed);
+        assert_eq!(t_lift - t2, Duration::from_millis(BUCKET_HOME_MS));
+
+        // 抬臂未满最短真实墙钟等待前，连续多帧也不得提前进入倒车。
+        for step_ms in (50..BUCKET_DEPOSIT_LIFT_MIN_MS).step_by(50) {
+            rig.step(&bucket_frame(), t2 + Duration::from_millis(step_ms));
+            assert!(
+                matches!(rig.track.phase(), BucketPhase::DepositLift { .. }),
+                "抬臂仅 {}ms 不应提前进入倒车",
+                step_ms
+            );
+        }
+
+        // 抬臂出桶完成 → 直接合爪并进入倒退（省去原地合爪干等）。
+        rig.step(&bucket_frame(), t_lift);
         let BucketPhase::Backoff { until: t4 } = rig.track.phase() else {
             panic!("期望 Backoff,实得 {:?}", rig.track.phase());
         };
-        assert_eq!(t4 - t3, Duration::from_millis(BUCKET_DEPOSIT_BACKOFF_MS));
+        assert_eq!(t4 - t_lift, Duration::from_millis(BUCKET_DEPOSIT_BACKOFF_MS));
         // 倒退期间还没收工(控制权还在桶流程手里)。
         assert_eq!(
             rig.step(&bucket_frame(), t4 - Duration::from_millis(1)),

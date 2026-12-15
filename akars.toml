@@ -9,27 +9,27 @@
 # ── 底盘运动:直线锁定 / 修正脉冲 / 接近速度分级 / 搜索与后退 ──
 [chassis]
 reference_frame_width = 640.0 # 像素类阈值以此为基准按分辨率缩放
-center_margin = 35            # 基础中心死区(像素),偏离中心在此内视为已居中
-margin_proximity_gain = 0.0   # 中心死区随接近放大的系数
-lane_break_px = 18            # 跑偏判定阈值(像素),超过才起修正脉冲
-turn_pulse_speed = 30         # 原地转修正脉冲幅值(角速度)
-turn_pulse_speed_diff = 10    # 差速段(远处)修正脉冲幅值,比原地转轻一档
-turn_pulse_gain_ms = 400.0    # 脉冲时长增益:时长 = 增益 × 归一化偏差 × 接近阻尼
-turn_pulse_min_ms = 55        # 脉冲时长下限(克服静摩擦)
-turn_pulse_max_ms = 500       # 脉冲时长上限
-correct_settle_ms = 100       # 脉冲后的静置时长(相位裕度,等惯性停稳)
-brake_travel_margin = 2.0     # 预测刹车收油余量(以“一帧行程”为单位)
+center_margin = 42            # 基础中心死区(像素),偏离中心在此内视为已居中
+margin_proximity_gain = 0.8   # 中心死区随接近放大的系数(球近时适度放宽,防微抖反复左右摆)
+lane_break_px = 42            # 跑偏判定阈值(像素),不低于 center_margin 避免已居中还触发原地转
+turn_pulse_speed = 42         # 原地转修正脉冲幅值(27% PWM,略高于26%静摩擦下限;靠短脉宽+预测刹车控转角)
+turn_pulse_speed_diff = 14    # 差速段(远处)修正脉冲幅值(配合44/52基速,外轮34%/38% PWM顺滑转弯)
+turn_pulse_gain_ms = 180.0    # 脉冲时长增益:缩短单次转角,宁可分两小步对准也不甩过头
+turn_pulse_min_ms = 45        # 脉冲时长下限(短促微调)
+turn_pulse_max_ms = 160       # 脉冲时长上限(压低单次最大转角,防左右无限摇摆)
+correct_settle_ms = 180       # 脉冲后的静置时长(约 3 帧,等车身惯性与相机画面完全停稳)
+brake_travel_margin = 2.6     # 预测刹车收油余量(提前收油,抵消近距一帧滞后过冲)
 proximity_damp_min = 0.35     # 接近阻尼下限,球越近脉冲压得越短
 turn_inplace_area = 0.20      # area_ratio ≥ 此值丢掉前进分量,原地转
-chase_far_area = 0.030         # 远/中分级面积阈值
-chase_mid_area = 0.12         # 中/近分级面积阈值
-chase_speed_far = 35          # 远处接近速度
-chase_speed_mid = 27         # 中处接近速度
-chase_speed_near = 22         # 近处接近速度(不低于实测能推动整车的下限)
-idle_speed = 30               # 丢球后原地慢转搜索速度
-backward_speed = 35           # 太近时的后退速度
+chase_far_area = 0.04         # 远/中分级面积阈值(尽早降出远距快档)
+chase_mid_area = 0.13         # 中/近分级面积阈值(提前减至近距慢档,防止冲到球前过近)
+chase_speed_far = 52          # 远处接近速度(31% PWM)
+chase_speed_mid = 44          # 中处接近速度(27% PWM,高于26%静摩擦下限)
+chase_speed_near = 40         # 近处接近速度(26% PWM,持续滚动的最慢档;配预测刹车+静摩擦助推兜底)
+idle_speed = 42               # 丢球后原地慢转搜索速度(27% PWM)
+backward_speed = 46           # 太近时的后退速度(28% PWM)
 turn_reverse = false           # 全局转向极性:轮子通道与物理左右反接时置 true,同时纠正追球/搜索(正常接线用 false;抓取盲转方向看 grab_turn_direction)
-crawl_speed = 35 
+crawl_speed = 46
 
 # ── 抓取状态机:距离阈值、确认帧数、各段时长 ──
 [grab]
@@ -55,15 +55,16 @@ grab_close_tolerance_deg = 15.0
 bucket_color = "red"
 chase_bucket = true
 search_speed = 42
-approach_speed_far = 80
-approach_speed = 60
-brake_speed = 34
-area_brake = 0.65
-area_deposit = 0.85
+approach_speed_far = 75
+approach_speed = 50
+brake_speed = 26
+area_brake = 0.45
+area_deposit = 0.74
 max_bias = 14
-deposit_ms = 1200
-home_ms = 1000
-deposit_backoff_ms = 1200
+brake_ms = 200
+deposit_ms = 950
+home_ms = 900
+deposit_backoff_ms = 1000
 lift_area = 0.50 
 lift_turn_ms = 1500
 

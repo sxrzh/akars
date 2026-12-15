@@ -185,6 +185,12 @@ impl Arm {
         self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
     }
 
+    /// 按指定时长张开夹爪（放球阶段配合 `#002PRAD!` 提前确认，不必等满 1000ms）。
+    pub fn release_timed(&mut self, time_ms: i32) {
+        let a = config::get().arm;
+        self.set_angle(2, a.id2_angle_open, time_ms);
+    }
+
     /// 读回夹爪当前角度(度);读不到或关闭 `grab_verify` 时返回 `None`。
     pub fn claw_angle_deg(&mut self) -> Option<f32> {
         let a = config::get().arm;
@@ -192,10 +198,39 @@ impl Arm {
             .map(|pulse| pulse_to_angle(pulse, &a))
     }
 
-    /// 放球后收拢姿态:机械臂抬到待机高位并合拢夹爪(缩小车头前伸宽度),
-    /// 防止倒车脱离和原地旋转找球时张开的爪子勾住桶沿。
-    /// 使用与 `arm.grab()` 相同的 `grab_move_time_ms`,确保舵机完整走完行程。
-    /// 下一次抓球时 `arm.grab()` 会自动重新张开夹爪。
+    /// 读回抬臂关节(舵机1)当前角度(度),用于在倒车脱离桶沿前确认机械臂已真正抬出桶口。
+    pub fn arm_lift_angle_deg(&mut self) -> Option<f32> {
+        let a = config::get().arm;
+        self.read_pulse(1).map(|pulse| pulse_to_angle(pulse, &a))
+    }
+
+    /// 放球后仅抬臂出桶(保持夹爪张开,避免爪子还在桶内时闭合卡住桶沿)。
+    pub fn lift_arm_only(&mut self) {
+        let a = config::get().arm;
+        self.set_angle(0, a.servo0_ready, a.grab_move_time_ms);
+        self.set_angle(1, a.servo1_ready, a.grab_move_time_ms);
+    }
+
+    /// 按指定时长仅抬臂出桶。
+    pub fn lift_arm_only_timed(&mut self, time_ms: i32) {
+        let a = config::get().arm;
+        self.set_angle(0, a.servo0_ready, time_ms);
+        self.set_angle(1, a.servo1_ready, time_ms);
+    }
+
+    /// 仅闭合夹爪(在机械臂已抬出桶口后收拢轮廓,防止后续旋转勾桶沿)。
+    pub fn close_claw(&mut self) {
+        let a = config::get().arm;
+        self.set_angle(2, a.id2_angle_close, a.grab_move_time_ms);
+    }
+
+    /// 按指定时长闭合夹爪（可在直线倒车脱离桶沿的同时并行闭合，节省原地等待时间）。
+    pub fn close_claw_timed(&mut self, time_ms: i32) {
+        let a = config::get().arm;
+        self.set_angle(2, a.id2_angle_close, time_ms);
+    }
+
+    /// 放球后收拢姿态:机械臂抬到待机高位并合拢夹爪。
     pub fn tuck_pos(&mut self) {
         let a = config::get().arm;
         let move_ms = a.grab_move_time_ms;

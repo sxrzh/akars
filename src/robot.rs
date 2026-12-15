@@ -207,8 +207,13 @@ struct RobotState {
     stall_frames: u16,
     stall_kick_until: Option<Instant>,
     stall_cooldown_until: Option<Instant>,
+    // 本帧 EMA 面积增长率与调整角度前“过近慢退”累计帧数。
+    ema_rate: f32,
+    too_close_frames: u16,
     // 丢球原地盲搜时的画面静止卡滞脱困监测。
     search_stall: MotionStallKick,
+    // 追球/转向修正/调角前慢退时的画面静止卡滞脱困监测。
+    chase_stall: MotionStallKick,
     // 「抓起来 → 追蓝桶 → 放进桶」流程的状态机。
     bucket: bucket::BucketTrack,
 }
@@ -231,7 +236,10 @@ impl Default for RobotState {
             stall_frames: 0,
             stall_kick_until: None,
             stall_cooldown_until: None,
+            ema_rate: 0.0,
+            too_close_frames: 0,
             search_stall: MotionStallKick::default(),
+            chase_stall: MotionStallKick::default(),
             bucket: bucket::BucketTrack::default(),
         }
     }
@@ -361,13 +369,20 @@ pub(crate) const BOTTOM_CLIP_ASPECT_PX: f32 = 20.0;
 // 防止中远距离因视角/检测框略扁误触发贴脸后退。
 const BOTTOM_CLIP_MIN_Y_FRAC: f32 = 0.75;
 // 已进入抓取距离(engaged)但未居中时的对准升级与超时参数:
-// 前 600ms 用至少 120ms 脉冲对准;超过 600ms 仍未居中则升档到 34% 实效 PWM + 220ms 脉冲
-// 克服原地静摩擦;超过 2000ms 仍未居中时,若偏差已在放宽边界内则直接下爪,不再无限死锁。
+// 前 600ms 用短促 65ms 脉冲微调,避免近距甩过头左右摇摆;超过 600ms 仍未居中才温和升档到
+// 28% 实效 PWM + 110ms 脉冲克服静摩擦;超过 2000ms 仍未居中且偏差在放宽边界内则直接下爪。
 const GRAB_ALIGN_ESCALATE_MS: u64 = 600;
 const GRAB_ALIGN_TIMEOUT_MS: u64 = 2000;
-const ENGAGED_ALIGN_MIN_PULSE_MS: u64 = 120;
-const ENGAGED_ALIGN_BOOST_PULSE_MS: u64 = 220;
+const ENGAGED_ALIGN_MIN_PULSE_MS: u64 = 65;
+const ENGAGED_ALIGN_BOOST_PULSE_MS: u64 = 110;
+const ALIGN_BOOST_PWM: i16 = 28;
 const GRAB_ALIGN_RELAXED_MARGIN_PX: i32 = 90;
+// 调整角度前过近慢退的速度上限与升档帧数:默认先以 ≤24 慢速直线倒车,连续 6 帧仍未脱离再升至 backward_speed。
+const PRE_ALIGN_BACKOFF_SPEED: i32 = 24;
+const TOO_CLOSE_BOOST_FRAMES: u16 = 6;
+// 追球逼近预测点刹:近球区(≥ grab_area * 0.70)且当前帧 EMA 涨势过快、预计 3 帧内冲过 grab_area 时提前点刹减速。
+const APPROACH_BRAKE_MIN_FRAC: f32 = 0.70;
+const APPROACH_BRAKE_EMA_RATE: f32 = 0.020;
 // 后退脉冲后静止观测窗的最长兜底时长(ms):正常等满 BACKOFF_SETTLE_MS 即复判,
 // 若因刹车瞬间模糊一帧未看到球则多等到此上限,避免拿 ema=0 误判球丢。
 const BACKOFF_SETTLE_MAX_MS: u64 = 600;
@@ -685,6 +700,7 @@ fn handle_detections(
     // 再用稳态新帧更新 ema/ball_clipped,避免把后退前旧帧种进刚清零的 gate。
     if !matches!(robot.grab_phase, GrabPhase::Idle) {
         robot.search_stall.reset();
+        robot.chase_stall.reset();
         if matches!(robot.grab_phase, GrabPhase::BackoffSettle { .. }) {
             if let Some(b) = best_ball(detections) {
                 let clipped = ball_bottom_clipped(b, image_h);
@@ -726,6 +742,7 @@ fn handle_detections(
             // 同时只暂停驻留计时而保留 ema/engaged,避免单帧偶发漏检把车踢回前进撞球。
             robot.gate.pause_dwell();
             robot.search_stall.reset();
+            robot.chase_stall.reset();
             eprintln!(
                 "[detect] missed {}/{} frames, holding",
                 robot.miss_count, cfg.grab.lost_grace_frames
@@ -741,6 +758,7 @@ fn handle_detections(
             // 若低 PWM 落入静摩擦死区(画面连续静止),自动以 34% 实效 PWM 脱困助推。
             robot.gate.reset();
             robot.status = RobotStatus::ChaseTennis;
+            robot.chase_stall.reset();
             let last_offset = robot.ball_cx - image_w / 2;
             let polarity = if cfg.chassis.turn_reverse { -1 } else { 1 };
             let base_speed = cfg.chassis.idle_speed;
@@ -774,6 +792,9 @@ fn handle_detections(
         }
         return None;
     };
+    if robot.miss_count > 0 {
+        robot.chase_stall.reset();
+    }
     robot.miss_count = 0;
     robot.search_stall.reset();
 
@@ -782,7 +803,13 @@ fn handle_detections(
     let center = image_w / 2;
 
     // 滤波先于居中判定:近距离放大用的裕度也吃 ema,两者同一时刻口径一致。
+    let prev_ema = robot.gate.ema;
     robot.gate.observe(area_ratio, &cfg);
+    robot.ema_rate = if prev_ema > 0.0 {
+        (robot.gate.ema - prev_ema).max(0.0)
+    } else {
+        0.0
+    };
     let center_margin = proximity_center_margin(image_w, robot.gate.ema);
     let offset = ball_cx - center;
     let centered = offset.abs() <= center_margin;
@@ -830,6 +857,54 @@ fn handle_detections(
         }
     }
 
+    // 调整角度/确认抓球前先检测是否距离过近:只要 ema ≥ grab_area_max(例如 0.46),
+    // 无论是否居中、是否 engaged,一律先直线慢速倒车拉开余量,避免贴着球原地转向把球踢飞。
+    // 若慢退速度落入静摩擦死区导致画面不动,通过 chase_stall 自动以 34% 实效 PWM 脱困倒车。
+    if robot.gate.ema >= cfg.grab.grab_area_max {
+        let now = Instant::now();
+        robot.gate.pause_dwell();
+        if robot.too_close_frames == 0 {
+            robot.steer_phase = SteerPhase::Straight;
+            robot.chase_stall.reset();
+        }
+        reset_stall_watch(robot);
+        robot.too_close_frames = robot.too_close_frames.saturating_add(1);
+        let slow = cfg.chassis.backward_speed.clamp(1, PRE_ALIGN_BACKOFF_SPEED);
+        let base_back = if robot.too_close_frames >= TOO_CLOSE_BOOST_FRAMES {
+            slow.max(cfg.chassis.backward_speed)
+        } else {
+            slow
+        };
+        let kick = frame_pixels.and_then(|(px, pw, ph)| {
+            robot.chase_stall.step(
+                px,
+                pw,
+                ph,
+                base_back,
+                slow,
+                TOO_CLOSE_BOOST_FRAMES,
+                motor,
+                now,
+            )
+        });
+        let back_spd = kick.unwrap_or(base_back);
+        if let Some(k) = kick {
+            eprintln!(
+                "[grab] too-close backoff stalled (ema={:.3}, pwm={}%) -> kick -{k}",
+                robot.gate.ema,
+                motor.effective_pwm(k)
+            );
+        } else if robot.too_close_frames == 1 || robot.too_close_frames.is_multiple_of(10) {
+            eprintln!(
+                "[grab] too close before align (ema={:.3} >= {:.3}, offset={offset}) -> slow backoff at -{back_spd}",
+                robot.gate.ema, cfg.grab.grab_area_max
+            );
+        }
+        motor.drive(-back_spd, -back_spd);
+        return Some(offset);
+    }
+    robot.too_close_frames = 0;
+
     // 球底出镜头:
     // 1) 若面积已达 grab_area * CLIPPED_ENGAGE_RATIO(例如当前俯角下 0.31 即触底而
     //    grab_area=0.39),直接进抓取门控(刹停/对准/驻留确认/抓球),不再一脚踢进 Backoff
@@ -868,6 +943,7 @@ fn handle_detections(
     if robot.gate.engaged && centered {
         robot.status = RobotStatus::GrabTennis;
         robot.steer_phase = SteerPhase::Straight; // 已站定,滞环状态跟着复位
+        robot.chase_stall.reset();
         motor.brake();
         if fired {
             start_grab(robot, robot.gate.ema, now, arm);
@@ -880,6 +956,7 @@ fn handle_detections(
     servo_step(
         offset,
         prev_offset,
+        frame_pixels,
         image_w,
         robot.gate.ema,
         robot.gate.engaged,
@@ -898,6 +975,7 @@ fn handle_detections(
 fn servo_step(
     offset: i32,
     prev_offset: Option<i32>,
+    frame_pixels: Option<(&[u8], i32, i32)>,
     image_w: i32,
     area_ratio: f32,
     engaged: bool,
@@ -915,46 +993,118 @@ fn servo_step(
     // 全局转向极性:`[chassis] turn_reverse` 置 true 时镜像左右,追球/搜索/追桶共用。
     let polarity = if cfg.chassis.turn_reverse { -1 } else { 1 };
     let align_boosted = engaged && !centered && engaged_align_boosted(robot, now);
-    let turn = match robot.steer_phase {
+    let (turn_dir, base_turn_amp, turn) = match robot.steer_phase {
         SteerPhase::Correcting { dir, .. } => {
             let base_amp = turn_amplitude(area_ratio);
             let amp = if align_boosted {
-                motor.breakaway_speed(base_amp, BREAKAWAY_TARGET_PWM)
+                motor.breakaway_speed(base_amp, ALIGN_BOOST_PWM)
             } else {
-                base_amp
+                // 预测刹车收油:接近中心时按 brake_scale(0..=1) 平滑降低转向幅值,减轻近距过冲摆动。
+                let scale = brake_scale(offset, prev_offset);
+                ((base_amp as f32 * scale).round() as i32).max(if base_amp > 0 { 1 } else { 0 })
             };
-            steer_turn(dir, amp, polarity)
+            (dir, base_amp, steer_turn(dir, amp, polarity))
         }
-        SteerPhase::Straight | SteerPhase::Settling { .. } => 0,
+        SteerPhase::Straight | SteerPhase::Settling { .. } => (0, 0, 0),
     };
 
-    // 居中直行静摩擦卡滞检测:不限面积下限(远中近全程兜底,避免低速挡落入静摩擦死区后
-    // 连续数十秒原地不动);连续多帧面积无进展时按当前 speed_scale 折算 34% 实效 PWM 助推。
-    let drive_speed = if turn == 0 && forward > 0 && !engaged && centered {
-        let min_kick = cfg.chassis.crawl_speed;
+    // 追球静摩擦卡滞兜底(两路协同):
+    // 1) 直线/静置段(`turn == 0 && forward > 0 && !engaged`,无论是否居中):
+    //    先看 EMA 面积进展,若画面有亮度监测再叠加 chase_stall(连续静止 10 帧触发 34% 脱困助推);
+    // 2) 转向修正段(`turn != 0 && !align_boosted`):
+    //    转向时 EMA 不涨,用 chase_stall 监测画面是否完全静止,静摩擦卡死时以脱困速度+转向差速拉出。
+    let min_kick = cfg.chassis.crawl_speed;
+    let (drive_speed, turn_kick_spd) = if turn == 0 && forward > 0 && !engaged {
         let target_kick = if min_kick > 0 {
             motor.breakaway_speed(min_kick.max(forward), BREAKAWAY_TARGET_PWM)
         } else {
             0
         };
         if let Some(kick_speed) = update_stall_kick(robot, area_ratio, forward, target_kick, now) {
-            kick_speed
+            robot.chase_stall.reset();
+            (kick_speed, None)
         } else {
-            forward
+            let luma_kick = frame_pixels.and_then(|(px, pw, ph)| {
+                robot.chase_stall.step(
+                    px,
+                    pw,
+                    ph,
+                    forward,
+                    min_kick.max(forward),
+                    STALL_FRAMES_TRIGGER,
+                    motor,
+                    now,
+                )
+            });
+            if let Some(k) = luma_kick {
+                eprintln!(
+                    "[chase] straight/settle stalled (centered={centered}, offset={offset}, ema={area_ratio:.3}, fwd={forward}) -> kick {k} (pwm={}%)",
+                    motor.effective_pwm(k)
+                );
+                (k, None)
+            } else {
+                (forward, None)
+            }
+        }
+    } else if turn != 0 {
+        reset_stall_watch(robot);
+        if align_boosted {
+            robot.chase_stall.reset();
+            (forward, None)
+        } else {
+            let cmd_mag = bias.abs().max(turn.abs());
+            let kick_floor = min_kick.max(base_turn_amp);
+            let luma_kick = frame_pixels.and_then(|(px, pw, ph)| {
+                robot.chase_stall.step(
+                    px,
+                    pw,
+                    ph,
+                    cmd_mag,
+                    kick_floor,
+                    STALL_FRAMES_TRIGGER,
+                    motor,
+                    now,
+                )
+            });
+            if let Some(k) = luma_kick {
+                let kick_turn = if bias == 0 {
+                    steer_turn(turn_dir, k, polarity)
+                } else {
+                    steer_turn(turn_dir, base_turn_amp.min(k / 2).max(1), polarity)
+                };
+                let kick_bias = if bias > 0 { k } else { 0 };
+                eprintln!(
+                    "[chase] turn stalled (offset={offset}, ema={area_ratio:.3}, cmd_mag={cmd_mag}) -> kick L={} R={} (pwm={}%)",
+                    kick_bias + kick_turn,
+                    kick_bias - kick_turn,
+                    motor.effective_pwm(k)
+                );
+                (kick_bias, Some(kick_turn))
+            } else {
+                (forward, None)
+            }
         }
     } else {
         reset_stall_watch(robot);
-        forward
+        robot.chase_stall.reset();
+        (forward, None)
     };
 
     if servo_log() || align_boosted && turn != 0 {
+        let (log_l, log_r) = match turn_kick_spd {
+            Some(kt) => (drive_speed + kt, drive_speed - kt),
+            None => (bias + turn, bias - turn),
+        };
         eprintln!(
-            "[servo] offset={offset} phase={:?} turn={turn} fwd={drive_speed} bias={bias} brake={:.2} L={} R={} boosted={align_boosted}",
+            "[servo] offset={offset} phase={:?} turn={turn} fwd={drive_speed} bias={bias} brake={:.2} L={log_l} R={log_r} boosted={align_boosted}",
             robot.steer_phase,
             brake_scale(offset, prev_offset),
-            bias + turn,
-            bias - turn
         );
+    }
+
+    if let Some(kt) = turn_kick_spd {
+        motor.drive(drive_speed + kt, drive_speed - kt);
+        return;
     }
 
     if turn == 0 {
@@ -968,8 +1118,24 @@ fn servo_step(
                 motor.standby();
             }
         } else {
-            // 同值下发 = 严格直线。
-            motor.drive(drive_speed, drive_speed);
+            // 逼近预测点刹:球已接近抓球区且当前帧 EMA 涨势很快、3 帧内即将冲过 grab_area 时
+            // 主动点刹卸掉惯性,防止冲进 grab_area_max 变得过近。
+            let closing_too_fast = !engaged
+                && centered
+                && area_ratio >= cfg.grab.grab_area * APPROACH_BRAKE_MIN_FRAC
+                && robot.ema_rate >= APPROACH_BRAKE_EMA_RATE
+                && area_ratio + 3.0 * robot.ema_rate >= cfg.grab.grab_area;
+            if closing_too_fast {
+                robot.chase_stall.reset();
+                eprintln!(
+                    "[chase] approaching fast (ema={area_ratio:.3}, rate={:.3}) -> predictive brake",
+                    robot.ema_rate
+                );
+                motor.brake();
+            } else {
+                // 同值下发 = 严格直线。
+                motor.drive(drive_speed, drive_speed);
+            }
         }
         return;
     }
@@ -983,7 +1149,7 @@ fn reset_stall_watch(robot: &mut RobotState) {
     robot.stall_frames = 0;
 }
 
-/// 推进居中直行静摩擦卡滞检测;返回 `Some(speed)` 表示本帧应下发脱困助推速度。
+/// 推进直行/静置段静摩擦卡滞检测;返回 `Some(speed)` 表示本帧应下发脱困助推速度。
 fn update_stall_kick(
     robot: &mut RobotState,
     area_ratio: f32,
@@ -1011,6 +1177,8 @@ fn update_stall_kick(
     if robot.stall_anchor_ema <= 0.0 || area_ratio >= robot.stall_anchor_ema + STALL_EMA_PROGRESS {
         robot.stall_anchor_ema = area_ratio;
         robot.stall_frames = 1;
+        // 面积确实在推进 → 车在动,同步清零亮度静止计数,避免纯色地面误判静止。
+        robot.chase_stall.clear_stall_count();
         return None;
     }
     robot.stall_frames = robot.stall_frames.saturating_add(1);
@@ -1105,13 +1273,13 @@ fn advance_steer_phase(
 ) {
     match robot.steer_phase {
         SteerPhase::Straight => {
-            // 正常追球按 lane_break_px 抑制抖动;但一旦已进入抓取距离(engaged)且未居中,
-            // 必须按 center_margin 立即起修正脉冲,否则偏差落在 (center_margin, lane_break_px]
-            // 区间会既不前进也不转向也不计时,原地死锁。
+            // 正常追球按 max(lane_break_px, proximity_center_margin) 判定:
+            // 避免配置里 lane_break_px < center_margin 时,球已居中却仍触发原地转导致左右摇摆。
+            let center_px = proximity_center_margin(image_w, robot.gate.ema);
             let break_px = if robot.gate.engaged {
-                proximity_center_margin(image_w, robot.gate.ema)
+                center_px
             } else {
-                scaled_px(config::get().chassis.lane_break_px, image_w)
+                scaled_px(config::get().chassis.lane_break_px, image_w).max(center_px)
             };
             if offset.abs() > break_px {
                 let dir = if offset >= 0 { 1 } else { -1 };
@@ -1154,15 +1322,22 @@ fn advance_steer_phase(
 }
 
 /// 修正脉冲时长:幅值恒定,时长正比于偏差(时间平均 = 细修正),夹在实测区间内。
+/// 进入近距原地转区(`area_ratio >= turn_inplace_area`)后单次脉冲上限额外压到 ≤160ms,
+/// 避免近处角放大倍数高导致一次甩过头、陷入左右摇摆。
 fn pulse_ms(offset: i32, image_w: i32, area_ratio: f32) -> u64 {
     let chassis = config::get().chassis;
     let half_width = (image_w / 2).max(1) as f32;
     let norm = (offset.abs() as f32 / half_width).min(1.0);
     let damp = (1.0 - area_ratio.max(0.0)).clamp(chassis.proximity_damp_min, 1.0);
-    (chassis.turn_pulse_gain_ms * norm * damp).round().clamp(
-        chassis.turn_pulse_min_ms as f32,
-        chassis.turn_pulse_max_ms as f32,
-    ) as u64
+    let max_ms = if area_ratio >= chassis.turn_inplace_area {
+        chassis.turn_pulse_max_ms.min(160) as f32
+    } else {
+        chassis.turn_pulse_max_ms as f32
+    };
+    (chassis.turn_pulse_gain_ms * norm * damp)
+        .round()
+        .clamp(chassis.turn_pulse_min_ms as f32, max_ms.max(chassis.turn_pulse_min_ms as f32))
+        as u64
 }
 
 /// 按参考帧宽等比缩放一个像素阈值。
@@ -1231,15 +1406,18 @@ fn begin_backoff(robot: &mut RobotState) {
     robot.backoff_retries = 0;
     robot.backoff_discarded = 0;
     robot.backoff_observed = 0;
+    robot.too_close_frames = 0;
+    robot.ema_rate = 0.0;
     reset_stall_watch(robot);
     robot.stall_kick_until = None;
     robot.stall_cooldown_until = None;
+    robot.chase_stall.reset();
     robot.steer_phase = SteerPhase::Straight;
     robot.grab_phase = GrabPhase::Backoff;
 }
 
 /// 确认够近且居中后进入抓取序列。
-/// 若启用了 `pre_grab_claw_cycles`(默认 2),先保持底盘刹停做指定次数的爪子开合调试,
+/// 若启用了 `pre_grab_claw_cycles`(默认 0),先保持底盘刹停做指定次数的爪子开合调试,
 /// 结束后再根据 `area_ratio` 进入后退(太近)或盲转下爪(Turn)。
 fn start_grab(robot: &mut RobotState, area_ratio: f32, now: Instant, arm: &mut Arm) {
     let cfg = config::get();
@@ -1247,9 +1425,12 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32, now: Instant, arm: &mut A
     robot.backoff_retries = 0;
     robot.backoff_discarded = 0;
     robot.backoff_observed = 0;
+    robot.too_close_frames = 0;
+    robot.ema_rate = 0.0;
     reset_stall_watch(robot);
     robot.stall_kick_until = None;
     robot.stall_cooldown_until = None;
+    robot.chase_stall.reset();
     robot.steer_phase = SteerPhase::Straight;
     robot.area_ratio = area_ratio;
 
@@ -2917,5 +3098,119 @@ mod tests {
         let _ = MotorConfig::default();
         let _ = STALL_KICK_MS;
         let _ = STALL_COOLDOWN_MS;
+    }
+
+    /// 调整角度前先检测是否过近:当 ema >= grab_area_max 且未居中时,不得起转向脉冲,
+    /// 应保持 SteerPhase::Straight 先直线慢速倒车拉开距离。
+    #[test]
+    fn too_close_before_align_backs_off_slowly_instead_of_turning() {
+        let mut robot = RobotState::default();
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        let det = Detection {
+            bbox: Box2d {
+                x: 200.0, // offset = -120(未居中,原本会触发左转调角)
+                y: 210.0,
+                w: 380.0,
+                h: 350.0, // area = 0.578 > grab_area_max(0.55)
+            },
+            score: 0.96,
+            ..Detection::default()
+        };
+        handle_detections(
+            &[det],
+            None,
+            640,
+            360,
+            None,
+            &mut robot,
+            &mut motor,
+            &mut arm,
+        );
+        assert!(
+            matches!(robot.steer_phase, SteerPhase::Straight),
+            "过近时应先直线慢退,不得进入 Correcting 转向"
+        );
+        assert_eq!(robot.too_close_frames, 1);
+        assert!(!robot.gate.engaged);
+    }
+
+    /// 回归 logs/akars-2026-12-16T02-55-40Z.log:
+    /// 中距追球且未居中(area=0.117, cx=402, offset=+82, engaged=false, centered=false)时,
+    /// 若底盘落入静摩擦死区导致画面连续静止,即使未居中也必须触发 chase_stall 脱困助推,
+    /// 不得永远停在 Correcting(L=33,R=13)↔Settling(L=23,R=23) 里不动。
+    #[test]
+    fn unaligned_chase_and_turn_stall_kicks_via_luma() {
+        let mut robot = RobotState::default();
+        let (mut motor, mut arm) = (Motor::mock_with_scale(50, 22), Arm::mock());
+        let det = Detection {
+            bbox: Box2d {
+                x: 402.0, // offset = +82 > break_px
+                y: 205.0,
+                w: 170.0,
+                h: 158.0, // area ≈ 0.117 (中距)
+            },
+            score: 0.94,
+            ..Detection::default()
+        };
+        // 构造带水平条纹的静止帧与水平平移帧(640x360 Y 平面,避免对角平移整周期重合)。
+        let make_frame = |shift_x: usize| -> Vec<u8> {
+            let mut px = vec![80u8; 640 * 360];
+            for y in 0..360 {
+                for x in 0..640 {
+                    let stripe = ((x + shift_x) / 40).is_multiple_of(2);
+                    px[y * 640 + x] = if stripe { 210 } else { 30 };
+                }
+            }
+            px
+        };
+        let static_frame = make_frame(0);
+        let moving_frame = make_frame(40);
+
+        // 1) 画面持续变化(车在动)时不得误触发 chase_stall 助推。
+        for i in 0..(STALL_FRAMES_TRIGGER + 4) {
+            let f = if i % 2 == 0 {
+                &static_frame
+            } else {
+                &moving_frame
+            };
+            handle_detections(
+                &[det],
+                Some((&f[..], 640, 360)),
+                640,
+                360,
+                Some(82),
+                &mut robot,
+                &mut motor,
+                &mut arm,
+            );
+        }
+        assert!(
+            !robot.chase_stall.is_kicking(),
+            "画面在动时不应误触发 chase_stall 助推"
+        );
+
+        // 2) 画面连续静止(未居中且在 Correcting/Settling/Straight 间循环)必须触发 chase_stall 助推。
+        let mut kicked = false;
+        for _ in 0..(STALL_FRAMES_TRIGGER + 6) {
+            handle_detections(
+                &[det],
+                Some((&static_frame[..], 640, 360)),
+                640,
+                360,
+                Some(82),
+                &mut robot,
+                &mut motor,
+                &mut arm,
+            );
+            if robot.chase_stall.is_kicking() {
+                kicked = true;
+                break;
+            }
+        }
+        assert!(
+            kicked,
+            "未居中追球连续静止帧必须触发 chase_stall 脱困助推,实得 {:?}",
+            robot.chase_stall
+        );
     }
 }

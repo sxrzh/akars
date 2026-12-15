@@ -9,27 +9,27 @@
 # ── 底盘运动:直线锁定 / 修正脉冲 / 接近速度分级 / 搜索与后退 ──
 [chassis]
 reference_frame_width = 640.0 # 像素类阈值以此为基准按分辨率缩放
-center_margin = 50            # 基础中心死区(像素),偏离中心在此内视为已居中
-margin_proximity_gain = 2.0   # 中心死区随接近放大的系数
-lane_break_px = 80            # 车道滞环的跑偏判定阈值(像素),超过才起修正脉冲
-turn_pulse_speed = 35         # 原地转修正脉冲幅值(角速度)
-turn_pulse_speed_diff = 10    # 差速段(远处)修正脉冲幅值,比原地转轻一档
-turn_pulse_gain_ms = 400.0    # 脉冲时长增益:时长 = 增益 × 归一化偏差 × 接近阻尼
-turn_pulse_min_ms = 55        # 脉冲时长下限(克服静摩擦)
-turn_pulse_max_ms = 500       # 脉冲时长上限
-correct_settle_ms = 100       # 脉冲后的静置时长(相位裕度,等转动惯性停稳)
-brake_travel_margin = 2.0     # 预测刹车的收油余量(以“一帧行程”为单位)
+center_margin = 42            # 基础中心死区(像素),偏离中心在此内视为已居中
+margin_proximity_gain = 0.8   # 中心死区随接近放大的系数
+lane_break_px = 42            # 车道滞环的跑偏判定阈值(像素),建议 ≥ center_margin
+turn_pulse_speed = 42         # 原地转修正脉冲幅值(需高于底盘静摩擦对应的逻辑速度)
+turn_pulse_speed_diff = 14    # 差速段(远处)修正脉冲幅值,比原地转轻一档
+turn_pulse_gain_ms = 180.0    # 脉冲时长增益:时长 = 增益 × 归一化偏差 × 接近阻尼
+turn_pulse_min_ms = 45        # 脉冲时长下限(短促微调)
+turn_pulse_max_ms = 160       # 脉冲时长上限(压低单次最大转角,防近距左右摆)
+correct_settle_ms = 180       # 脉冲后的静置时长(相位裕度,等转动惯性与画面停稳)
+brake_travel_margin = 2.6     # 预测刹车的收油余量(以“一帧行程”为单位)
 proximity_damp_min = 0.35     # 接近阻尼下限,球越近脉冲压得越短
 turn_inplace_area = 0.20      # area_ratio ≥ 此值丢掉前进分量,原地转
-chase_far_area = 0.15         # 远/中分级面积阈值
-chase_mid_area = 0.20         # 中/近分级面积阈值
-chase_speed_far = 35          # 远处接近速度
-chase_speed_mid = 25          # 中处接近速度
-chase_speed_near = 20         # 近处接近速度(不低于实测能推动整车的下限)
-idle_speed = 25               # 丢球后原地慢转搜索速度
-backward_speed = 30           # 太近时的后退速度
+chase_far_area = 0.04         # 远/中分级面积阈值(尽早降出远距快档)
+chase_mid_area = 0.13         # 中/近分级面积阈值(提前减至近距慢档)
+chase_speed_far = 52          # 远处接近速度
+chase_speed_mid = 44          # 中处接近速度
+chase_speed_near = 40         # 近处接近速度(不低于底盘静摩擦下限)
+idle_speed = 42               # 丢球后原地慢转搜索速度
+backward_speed = 46           # 太近时的后退速度
 turn_reverse = false           # 全局转向极性:轮子通道与物理左右反接时置 true,同时纠正追球/搜索/追桶(正常接线用 false;抓取盲转方向看 grab_turn_direction)
-crawl_speed = 35               # 近距居中直行被静摩擦卡住时的温和助推速度(0 = 禁用)
+crawl_speed = 46               # 追球被静摩擦卡住时的温和助推下限(0 = 禁用)
 
 # ── 抓取状态机:距离阈值、确认驻留时长、各段时长 ──
 [grab]
@@ -92,18 +92,18 @@ min_area_fullres = 1000        # 连通域最小面积(全分辨率像素数)
 confirm_frames = 3             # 连续看到桶多少帧才确认(防抖)
 lost_frames = 10               # 趋近中连续丢多少帧 → 退回搜索
 search_speed = 24              # 找不到桶时原地旋转速度(不能低于推得动整车的下限)
-approach_speed_far = 55        # 趋近速度(远距快速档,面积 < area_brake×0.5;转向 bias 按比例同步放大)
-approach_speed = 25            # 趋近速度(中距档)
-brake_speed = 22               # 制动区(面积 ≥ area_brake)的蠕行速度:须 ≥ 20 且 ≤ approach_speed
-area_brake = 0.70              # 桶面积比 ≥ 此值 → 进制动区,降到蠕行速度
-area_deposit = 0.90            # 桶面积比 ≥ 此值 → 够近,停车放球
+approach_speed_far = 75        # 趋近速度(远距快速档,面积 < area_brake×0.5;转向 bias 按比例同步放大)
+approach_speed = 50            # 趋近速度(中距档)
+brake_speed = 26               # 制动区(面积 ≥ area_brake)的蠕行速度:慢速平稳靠近,既不推桶也不拖慢
+area_brake = 0.45              # 桶面积比 ≥ 此值 → 提前进制动区慢行,避免撞桶
+area_deposit = 0.74            # 桶面积比 ≥ 此值 → 够近停车放球(落桶外则调大,推桶则调小)
 k_turn = 20.0                  # 比例转向增益:bias = k_turn × 偏差 / 半宽
-max_bias = 8                   # 转向 bias 上限(单轮加减的最大幅值)
+max_bias = 14                  # 转向 bias 上限(单轮加减的最大幅值)
 center_dead_zone = 15          # 中心死区(全分辨率像素),桶大目标不需要亚像素级对准
-brake_ms = 350                 # 放球前硬刹时长(墙钟定时,停稳后再松爪)
-deposit_ms = 1200              # 松爪后等舵机走完并落球(校验开角到位后再抬臂合爪)
-home_ms = 1000                 # 抬臂+合爪收拢等待时长(与 grab_move_time_ms 对齐,确保离开前爪子已合拢)
-deposit_backoff_ms = 300       # 放完球先倒这一小段再回追球(车头贴着桶,原地旋转会蹭到桶壁);只求退开、不求停准,速度用 [chassis] backward_speed;0 = 不退
+brake_ms = 200                 # 放球前硬刹时长(低速靠桶后短刹停稳即可,避免桶前空等)
+deposit_ms = 950               # 松爪放球最长等待(≥550ms 真实墙钟后轮询 #002PRAD!,张开到 ≥open-15° 即刻提前抬臂)
+home_ms = 900                  # 抬臂出桶最长等待(≥450ms 真实墙钟后轮询 #001PRAD!,抬到位即刻合爪并倒车)
+deposit_backoff_ms = 300       # 放完球先倒这一小段再回追球(合爪与直线倒车并行执行);0 = 不退
 
 # ── 电机映射:PWM 缩放与死区下限(ppr/pwm_freq 随 CMD_CONFIG 下发) ──
 [motor]

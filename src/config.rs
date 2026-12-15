@@ -567,8 +567,9 @@ turn_pulse_speed = 33
         assert_eq!(example.arm.startup_claw_hold_ms, 1000);
         assert_eq!(example.grab.pre_grab_claw_cycles, 0);
         assert_eq!(example.grab.pre_grab_claw_hold_ms, 1000);
-        assert_eq!(example.bucket.approach_speed_far, 55);
-        assert_eq!(example.bucket.deposit_ms, 1200);
-        assert_eq!(example.bucket.home_ms, 1000);
+        assert_eq!(example.bucket.approach_speed_far, 75);
+        assert_eq!(example.bucket.brake_ms, 200);
+        assert_eq!(example.bucket.deposit_ms, 950);
+        assert_eq!(example.bucket.home_ms, 900);
     }
 }
