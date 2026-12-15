@@ -62,7 +62,42 @@ impl Motor {
         eprintln!("[dbg][motor] CMD_INIT done, sending CMD_CONFIG");
         motor.cmd_config(config.ppr, config.pwm_freq);
         eprintln!("[dbg][motor] CMD_CONFIG done");
+        let cfg = crate::config::get();
+        let far_pwm = motor.effective_pwm(cfg.chassis.chase_speed_far);
+        let near_pwm = motor.effective_pwm(cfg.chassis.chase_speed_near);
+        let turn_pwm = motor.effective_pwm(cfg.chassis.turn_pulse_speed);
+        let search_pwm = motor.effective_pwm(cfg.bucket.search_speed);
+        eprintln!(
+            "[motor] scale={}% min_speed={} ppr={} pwm_freq={} (far={far_pwm}% near={near_pwm}% turn={turn_pwm}% bucket_search={search_pwm}%)",
+            config.speed_scale, config.min_speed, config.ppr, config.pwm_freq
+        );
+        if config.speed_scale <= 55 {
+            eprintln!(
+                "[motor] WARN: speed_scale={}% 偏低，低速档易落入底盘静摩擦死区（建议 /root/akars.toml 调至 65~85）",
+                config.speed_scale
+            );
+        }
         Ok(motor)
+    }
+
+    /// 计算逻辑速度经死区映射与 `speed_scale` 缩放后实际发往 ESP32 的 PWM 百分比(0..=100)。
+    pub fn effective_pwm(&self, speed: i32) -> i16 {
+        to_pwm(map_deadzone(speed, self.min_speed), self.speed_scale)
+    }
+
+    /// 计算使实际输出 PWM 不低于 `target_pwm` 的最小逻辑速度(不超过 `min_speed` 下限和 100 上限),
+    /// 用于在低 `speed_scale` 或底盘静摩擦卡滞时给出足够的脱困力矩。
+    pub fn breakaway_speed(&self, min_speed: i32, target_pwm: i16) -> i32 {
+        let floor = min_speed.clamp(1, 100);
+        if self.effective_pwm(floor) >= target_pwm {
+            return floor;
+        }
+        for s in (floor + 1)..=100 {
+            if self.effective_pwm(s) >= target_pwm {
+                return s;
+            }
+        }
+        100
     }
 
     /// 无硬件桩:port=None 时所有 send_frame 自然变 no-op(已有 Option 设计)。
@@ -261,5 +296,26 @@ mod tests {
         assert_eq!(to_pwm(100, 150), 150);
         assert_eq!(to_pwm(-100, 150), -150);
         assert_eq!(to_pwm(50, 150), 75);
+    }
+
+    #[test]
+    fn breakaway_speed_hits_target_pwm_across_scales() {
+        for (scale, min_speed) in [(50, 22), (65, 15), (85, 15)] {
+            let m = super::Motor {
+                port: None,
+                speed_scale: scale,
+                min_speed,
+            };
+            let spd = m.breakaway_speed(25, 34);
+            assert!(
+                m.effective_pwm(spd) >= 34,
+                "scale={scale} min_speed={min_speed} spd={spd} pwm={}",
+                m.effective_pwm(spd)
+            );
+            assert!(
+                spd == 25 || m.effective_pwm(spd - 1) < 34,
+                "应返回满足目标 PWM 的最小速度"
+            );
+        }
     }
 }

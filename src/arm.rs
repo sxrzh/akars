@@ -34,7 +34,10 @@ pub(crate) const GRAB_VERIFY: bool = true;
 pub(crate) const GRAB_CLOSE_TOLERANCE_DEG: f32 = 15.0;
 
 // 夹爪舵机编号(0/1 是手臂两轴,2 是爪)。
-const CLAW_SERVO_ID: i32 = 2;
+pub(crate) const CLAW_SERVO_ID: i32 = 2;
+// 程序启动初始化完成后爪子开合的次数(0 = 关闭)与每次动作后的等待时长(毫秒)。
+pub(crate) const STARTUP_CLAW_CYCLES: i32 = 0;
+pub(crate) const STARTUP_CLAW_HOLD_MS: u64 = 1000;
 // 读回位置的应答超时(ms)。ZP10S 的 PRAD 是同步应答,正常 <50ms。
 const READ_POSITION_TIMEOUT_MS: u64 = 200;
 

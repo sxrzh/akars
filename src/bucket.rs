@@ -92,9 +92,147 @@ pub(crate) const BUCKET_DEPOSIT_BACKOFF_MS: u64 = 300;
 /// 连通域的最小面积（**全分辨率像素数**，色度网格上按采样率折算）。
 pub(crate) const BUCKET_MIN_AREA_FULLRES: i32 = 1000;
 
-/// 调参开关：AKARS_BUCKET_LOG=1 时每帧打印桶状态机的决策（默认关）。
+/// 调参开关：AKARS_BUCKET_LOG=1 时每帧打印桶状态机的决策（默认关；
+/// 但阶段切换与周期心跳日志默认开启，避免进入 `[bucket]` 后日志变成黑盒）。
 fn bucket_log() -> bool {
     std::env::var("AKARS_BUCKET_LOG").is_ok()
+}
+
+/// 脱困助推的目标实际 PWM（%）：高于本车实测 26% 静摩擦下限，且与原版 34% 中速档一致，
+/// 无论 `speed_scale` 设为 50 还是 85 都能提供足够且可控的起步力矩。
+pub(crate) const BREAKAWAY_TARGET_PWM: i16 = 34;
+/// 画面亮度网格静止判定阈值（0..255 平均像素差）：低于此值视为相机画面完全未动。
+pub(crate) const STALL_LUMA_DIFF_THRESH: f32 = 2.5;
+/// 静摩擦脱困助推持续时长与冷却时长（ms）。
+pub(crate) const STALL_KICK_MS: u64 = 250;
+pub(crate) const STALL_COOLDOWN_MS: u64 = 500;
+/// 找桶阶段连续静止多少帧触发脱困助推（~0.6s）。
+const BUCKET_STALL_FRAMES: u16 = 10;
+/// 找桶阶段最长持续时间（ms）：超时仍未确认目标桶则松爪回到追球，避免永久卡死在 `[bucket]`。
+pub(crate) const BUCKET_FIND_TIMEOUT_MS: u64 = 15_000;
+/// 默认日志心跳间隔（帧）：即使未开 `AKARS_BUCKET_LOG`，也约每 1.5s 打印一次状态。
+const BUCKET_HEARTBEAT_FRAMES: u16 = 25;
+
+/// 轻量亮度网格快照（8×6 = 48 采样点，约 48 字节，保持 `Copy`），
+/// 用于在无目标检测（盲搜球 / 找桶）或低速趋近时判断底盘是否被静摩擦卡住。
+pub(crate) const LUMA_GRID_W: usize = 8;
+pub(crate) const LUMA_GRID_H: usize = 6;
+pub(crate) const LUMA_GRID_LEN: usize = LUMA_GRID_W * LUMA_GRID_H;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LumaSnapshot {
+    samples: [u8; LUMA_GRID_LEN],
+}
+
+impl Default for LumaSnapshot {
+    fn default() -> Self {
+        Self {
+            samples: [0; LUMA_GRID_LEN],
+        }
+    }
+}
+
+impl LumaSnapshot {
+    pub(crate) fn capture(pixels: &[u8], width: i32, height: i32) -> Option<Self> {
+        let w = width.max(1) as usize;
+        let h = height.max(1) as usize;
+        let y_len = w.checked_mul(h)?;
+        if pixels.len() < y_len {
+            return None;
+        }
+        let mut samples = [0u8; LUMA_GRID_LEN];
+        for gy in 0..LUMA_GRID_H {
+            let y = (gy * h + h / 2) / LUMA_GRID_H;
+            let row = y * w;
+            for gx in 0..LUMA_GRID_W {
+                let x = (gx * w + w / 2) / LUMA_GRID_W;
+                samples[gy * LUMA_GRID_W + gx] = pixels[row + x];
+            }
+        }
+        Some(Self { samples })
+    }
+
+    pub(crate) fn mean_abs_diff(&self, other: &Self) -> f32 {
+        let sum: u32 = self
+            .samples
+            .iter()
+            .zip(other.samples.iter())
+            .map(|(&a, &b)| a.abs_diff(b) as u32)
+            .sum();
+        sum as f32 / LUMA_GRID_LEN as f32
+    }
+}
+
+/// 基于画面亮度静止检测的通用静摩擦脱困监测（保持 `Copy`，追球搜索与追桶共用）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MotionStallKick {
+    prev_luma: Option<LumaSnapshot>,
+    stall_frames: u16,
+    kick_until: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl MotionStallKick {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 推进一帧静止检测；若连续 `frames_trigger` 帧画面几乎未动，返回助推速度。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step(
+        &mut self,
+        pixels: &[u8],
+        width: i32,
+        height: i32,
+        commanded_speed: i32,
+        min_kick_speed: i32,
+        frames_trigger: u16,
+        motor: &Motor,
+        now: Instant,
+    ) -> Option<i32> {
+        let Some(snap) = LumaSnapshot::capture(pixels, width, height) else {
+            self.reset();
+            return None;
+        };
+        let kick_speed =
+            motor.breakaway_speed(min_kick_speed.max(commanded_speed), BREAKAWAY_TARGET_PWM);
+        if let Some(until) = self.kick_until {
+            if now < until && kick_speed > commanded_speed {
+                return Some(kick_speed);
+            }
+            self.kick_until = None;
+        }
+        if let Some(cooldown) = self.cooldown_until {
+            if now < cooldown {
+                self.prev_luma = Some(snap);
+                self.stall_frames = 0;
+                return None;
+            }
+            self.cooldown_until = None;
+        }
+        if commanded_speed <= 0 || min_kick_speed <= 0 {
+            self.prev_luma = Some(snap);
+            self.stall_frames = 0;
+            return None;
+        }
+        if let Some(prev) = self.prev_luma.replace(snap) {
+            if prev.mean_abs_diff(&snap) < STALL_LUMA_DIFF_THRESH {
+                self.stall_frames = self.stall_frames.saturating_add(1);
+                if self.stall_frames >= frames_trigger {
+                    self.stall_frames = 0;
+                    self.kick_until = Some(now + Duration::from_millis(STALL_KICK_MS));
+                    self.cooldown_until =
+                        Some(now + Duration::from_millis(STALL_KICK_MS + STALL_COOLDOWN_MS));
+                    if kick_speed > commanded_speed {
+                        return Some(kick_speed);
+                    }
+                }
+            } else {
+                self.stall_frames = 0;
+            }
+        }
+        None
+    }
 }
 
 /// 全局转向极性：`[chassis] turn_reverse` 置 true 时镜像左右，与追球修正/
@@ -680,6 +818,12 @@ pub struct BucketTrack {
     confirm: i32,
     /// 连续看不到桶的帧数（趋近中用它决定退回搜索）。
     lost: i32,
+    /// `Find` 阶段首次进入的时刻；超时仍未找到桶则松爪回追球。
+    find_started: Option<Instant>,
+    /// 阶段内帧计数，用于低频心跳日志。
+    phase_frames: u16,
+    /// 画面静止卡滞脱困监测（`Find` 与 `Approaching` 共用）。
+    stall: MotionStallKick,
 }
 
 impl Default for BucketTrack {
@@ -688,6 +832,9 @@ impl Default for BucketTrack {
             phase: BucketPhase::Idle,
             confirm: 0,
             lost: 0,
+            find_started: None,
+            phase_frames: 0,
+            stall: MotionStallKick::default(),
         }
     }
 }
@@ -718,6 +865,9 @@ impl BucketTrack {
         self.phase = BucketPhase::Find;
         self.confirm = 0;
         self.lost = 0;
+        self.find_started = None;
+        self.phase_frames = 0;
+        self.stall.reset();
     }
 
     /// 收尾：清干净状态并把控制权交回追球。
@@ -725,9 +875,10 @@ impl BucketTrack {
         self.phase = BucketPhase::Idle;
         self.confirm = 0;
         self.lost = 0;
-        if bucket_log() {
-            eprintln!("[bucket] done -> back to chase");
-        }
+        self.find_started = None;
+        self.phase_frames = 0;
+        self.stall.reset();
+        eprintln!("[bucket] done -> back to chase");
         BucketOutcome::Finished
     }
 
@@ -743,10 +894,15 @@ impl BucketTrack {
         let (width, height, planar) = (frame.width, frame.height, frame.planar);
         // 本帧的桶参数快照（全局配置是 Copy，逐帧取一次即可）。
         let cfg = config::get().bucket;
+        self.phase_frames = self.phase_frames.saturating_add(1);
+        let verbose = bucket_log();
+        let heartbeat =
+            self.phase_frames == 1 || self.phase_frames.is_multiple_of(BUCKET_HEARTBEAT_FRAMES);
         match self.phase {
             BucketPhase::Idle => BucketOutcome::Finished,
 
             BucketPhase::Braking { until } => {
+                self.stall.reset();
                 if now < until {
                     motor.brake();
                     return BucketOutcome::Busy;
@@ -757,9 +913,8 @@ impl BucketTrack {
                 self.phase = BucketPhase::DepositRelease {
                     until: now + Duration::from_millis(cfg.deposit_ms),
                 };
-                if bucket_log() {
-                    eprintln!("[bucket] deposit: braking done, released ball");
-                }
+                self.phase_frames = 0;
+                eprintln!("[bucket] deposit: braking done, released ball");
                 BucketOutcome::Busy
             }
 
@@ -772,6 +927,10 @@ impl BucketTrack {
                 self.phase = BucketPhase::DepositHome {
                     until: now + Duration::from_millis(cfg.home_ms),
                 };
+                self.phase_frames = 0;
+                if verbose {
+                    eprintln!("[bucket] deposit: arm homing");
+                }
                 BucketOutcome::Busy
             }
 
@@ -783,13 +942,20 @@ impl BucketTrack {
                 // 球已落进桶,车头还贴着桶壁:先倒一小段再交还追球。不然下一步
                 // “没看到球 → 原地旋转搜索”就在桶鼻子上打转,车身扫过去就蹭上了。
                 match deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
-                    Some(phase) => self.phase = phase,
+                    Some(phase) => {
+                        self.phase = phase;
+                        self.phase_frames = 0;
+                        if verbose {
+                            eprintln!("[bucket] deposit: backing off");
+                        }
+                    }
                     None => return self.finish(),
                 }
                 BucketOutcome::Busy
             }
 
             BucketPhase::Backoff { until } => {
+                self.stall.reset();
                 // 只求离开桶:整段保持倒车速度,到点刹车交还追球。按帧定时,
                 // 差一帧的位移无所谓 —— 这里不需要抓球后退脉冲那种“退准”。
                 if now < until {
@@ -797,32 +963,42 @@ impl BucketTrack {
                     return BucketOutcome::Busy;
                 }
                 motor.brake();
-                if bucket_log() {
-                    eprintln!("[bucket] deposit: backed off, handing back to chase");
-                }
+                eprintln!("[bucket] deposit: backed off, handing back to chase");
                 self.finish()
             }
 
             BucketPhase::Find => {
+                let started = *self.find_started.get_or_insert(now);
+                if now.saturating_duration_since(started)
+                    >= Duration::from_millis(BUCKET_FIND_TIMEOUT_MS)
+                {
+                    eprintln!(
+                        "[bucket] find timed out after {}ms -> releasing ball and returning to chase",
+                        BUCKET_FIND_TIMEOUT_MS
+                    );
+                    motor.standby();
+                    arm.grab_pos();
+                    return self.finish();
+                }
                 match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
                     Some(r) => {
                         self.confirm += 1;
                         self.lost = 0;
+                        self.stall.reset();
                         // 确认期内站定不动，别边转边确认。
                         motor.standby();
                         if self.confirm >= cfg.confirm_frames {
                             self.phase = BucketPhase::Approaching;
                             self.confirm = 0;
-                            if bucket_log() {
-                                eprintln!(
-                                    "[bucket] confirmed, area={:.3} -> approach",
-                                    r.area_ratio
-                                );
-                            }
-                        } else if bucket_log() {
+                            self.phase_frames = 0;
                             eprintln!(
-                                "[bucket] find: seen {}/{} area={:.3}",
-                                self.confirm, cfg.confirm_frames, r.area_ratio
+                                "[bucket] confirmed, area={:.3} cx={} -> approach",
+                                r.area_ratio, r.cx
+                            );
+                        } else if verbose || heartbeat {
+                            eprintln!(
+                                "[bucket] find: seen {}/{} area={:.3} cx={}",
+                                self.confirm, cfg.confirm_frames, r.area_ratio, r.cx
                             );
                         }
                     }
@@ -832,9 +1008,30 @@ impl BucketTrack {
                         // 参考固定右转；不按"最后看到的一侧"回摆，因为桶可能从未出现过。
                         // 轮速过极性镜像后，日志里的"右转"始终指物理右转，与丢球搜索一致。
                         let p = turn_polarity();
-                        motor.drive(p * cfg.search_speed, -p * cfg.search_speed);
-                        if bucket_log() {
-                            eprintln!("[bucket] find: searching right, lost={}", self.lost);
+                        let kick = self.stall.step(
+                            frame.pixels,
+                            width,
+                            height,
+                            cfg.search_speed,
+                            cfg.search_speed,
+                            BUCKET_STALL_FRAMES,
+                            motor,
+                            now,
+                        );
+                        let spd = kick.unwrap_or(cfg.search_speed);
+                        if kick.is_some() {
+                            eprintln!(
+                                "[bucket] find: stalled (static friction) -> kick speed={spd} (pwm={}%)",
+                                motor.effective_pwm(spd)
+                            );
+                        }
+                        motor.drive(p * spd, -p * spd);
+                        if verbose || heartbeat {
+                            eprintln!(
+                                "[bucket] find: searching right spd={spd} lost={} elapsed={}ms",
+                                self.lost,
+                                now.saturating_duration_since(started).as_millis()
+                            );
                         }
                     }
                 }
@@ -845,40 +1042,71 @@ impl BucketTrack {
                 match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
                     None => {
                         self.lost += 1;
+                        self.stall.reset();
                         if self.lost > cfg.lost_frames {
                             self.phase = BucketPhase::Find;
                             self.confirm = 0;
+                            self.find_started = Some(now);
+                            self.phase_frames = 0;
                             motor.standby();
+                            eprintln!("[bucket] approach: lost -> back to find");
                         } else {
                             // 短暂丢失：站住等它回来，别接着往前冲。
                             motor.standby();
-                        }
-                        if bucket_log() {
-                            eprintln!("[bucket] approach: lost {}/{}", self.lost, cfg.lost_frames);
+                            if verbose {
+                                eprintln!(
+                                    "[bucket] approach: lost {}/{}",
+                                    self.lost, cfg.lost_frames
+                                );
+                            }
                         }
                     }
                     Some(r) => {
                         self.lost = 0;
                         if r.area_ratio >= cfg.area_deposit {
+                            self.stall.reset();
                             self.phase = BucketPhase::Braking {
                                 until: now + Duration::from_millis(cfg.brake_ms),
                             };
+                            self.phase_frames = 0;
                             motor.brake();
-                            if bucket_log() {
-                                eprintln!(
-                                    "[bucket] area={:.3} -> brake {}ms",
-                                    r.area_ratio, cfg.brake_ms
-                                );
-                            }
+                            eprintln!(
+                                "[bucket] area={:.3} -> brake {}ms",
+                                r.area_ratio, cfg.brake_ms
+                            );
                         } else {
-                            let (l, rr) = bucket_approach_command(
+                            let (base_l, base_r) = bucket_approach_command(
                                 r.area_ratio,
                                 r.cx,
                                 width / 2,
                                 turn_polarity(),
                             );
+                            let base_mag = base_l.abs().max(base_r.abs());
+                            let kick = self.stall.step(
+                                frame.pixels,
+                                width,
+                                height,
+                                base_mag,
+                                cfg.brake_speed,
+                                BUCKET_STALL_FRAMES,
+                                motor,
+                                now,
+                            );
+                            let (l, rr) = if let Some(kick_spd) = kick {
+                                let bias = (base_l - base_r) / 2;
+                                let kl = (kick_spd + bias).clamp(20, 100);
+                                let kr = (kick_spd - bias).clamp(20, 100);
+                                eprintln!(
+                                    "[bucket] approach: stalled (area={:.3}) -> kick L={kl} R={kr} (pwm={}%)",
+                                    r.area_ratio,
+                                    motor.effective_pwm(kick_spd)
+                                );
+                                (kl, kr)
+                            } else {
+                                (base_l, base_r)
+                            };
                             motor.drive(l, rr);
-                            if bucket_log() {
+                            if verbose || heartbeat {
                                 eprintln!(
                                     "[bucket] approach area={:.3} cx={} off={} L={} R={}",
                                     r.area_ratio,
@@ -1603,5 +1831,66 @@ mod tests {
             rig.step(&no_bucket_frame(), t);
         }
         assert_eq!(rig.track.phase(), BucketPhase::Idle);
+    }
+
+    #[test]
+    fn find_times_out_and_returns_to_chase() {
+        let mut rig = Rig::new();
+        let t0 = Instant::now();
+        rig.track.start();
+        let blank = no_bucket_frame();
+        assert_eq!(rig.step(&blank, t0), BucketOutcome::Busy);
+        assert_eq!(
+            rig.step(&blank, t0 + Duration::from_millis(BUCKET_FIND_TIMEOUT_MS - 100)),
+            BucketOutcome::Busy
+        );
+        assert!(rig.track.is_active());
+        assert_eq!(
+            rig.step(&blank, t0 + Duration::from_millis(BUCKET_FIND_TIMEOUT_MS)),
+            BucketOutcome::Finished
+        );
+        assert!(!rig.track.is_active());
+    }
+
+    #[test]
+    fn motion_stall_kick_triggers_on_static_frames_and_resets_on_motion() {
+        let mut kick = MotionStallKick::default();
+        let motor = Motor::mock();
+        let static_frame = no_bucket_frame();
+        let mut moved_frame = static_frame.clone();
+        for pixel in &mut moved_frame[..640 * 480] {
+            *pixel = 180;
+        }
+        let t0 = Instant::now();
+        // 第 0 帧建立基线，随后连续 BUCKET_STALL_FRAMES 帧静止即触发助推。
+        for i in 0..=BUCKET_STALL_FRAMES {
+            let t = t0 + Duration::from_millis(50 * i as u64);
+            let res = kick.step(&static_frame, 640, 480, 24, 24, BUCKET_STALL_FRAMES, &motor, t);
+            if i < BUCKET_STALL_FRAMES {
+                assert_eq!(res, None);
+            } else {
+                assert!(res.is_some(), "连续静止帧达阈值应触发助推");
+            }
+        }
+        // 运动画面应重置计数，不误触发。
+        kick.reset();
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            kick.step(&static_frame, 640, 480, 24, 24, BUCKET_STALL_FRAMES, &motor, t1),
+            None
+        );
+        assert_eq!(
+            kick.step(
+                &moved_frame,
+                640,
+                480,
+                24,
+                24,
+                BUCKET_STALL_FRAMES,
+                &motor,
+                t1 + Duration::from_millis(50)
+            ),
+            None
+        );
     }
 }

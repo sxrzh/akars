@@ -15,6 +15,7 @@
 use crate::arm::{
     ANGLE_MAX, GRAB_CLOSE_TOLERANCE_DEG, GRAB_VERIFY, ID2_ANGLE_CLOSE, ID2_ANGLE_OPEN, PULSE_MAX,
     PULSE_MIN, SERVO0_GRAB, SERVO0_LIFT, SERVO0_READY, SERVO1_GRAB, SERVO1_LIFT, SERVO1_READY,
+    STARTUP_CLAW_CYCLES, STARTUP_CLAW_HOLD_MS,
 };
 use crate::bucket::{
     BUCKET_APPROACH_SPD, BUCKET_AREA_BRAKE, BUCKET_AREA_DEPOSIT, BUCKET_BRAKE_MS, BUCKET_BRAKE_SPD,
@@ -26,11 +27,12 @@ use crate::motor::MotorConfig;
 use crate::robot::{
     AREA_FILTER_ALPHA, BACKWARD_SPEED, BRAKE_TRAVEL_MARGIN, CENTER_MARGIN, CHASE_FAR_AREA,
     CHASE_MID_AREA, CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR, CORRECT_SETTLE_MS,
-    GRAB_AREA, GRAB_AREA_MAX, GRAB_BACKOFF_MS, GRAB_CLOSE_MS, GRAB_CONFIRM_MS, GRAB_HOME_MS,
-    GRAB_HYSTERESIS_FRAC, GRAB_RELEASE_MS, GRAB_TURN_COUNT, GRAB_TURN_GAP_MS, GRAB_TURN_MS,
-    GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES, MARGIN_PROXIMITY_GAIN,
-    PROXIMITY_DAMP_MIN, REFERENCE_FRAME_WIDTH, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS,
-    TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
+    CRAWL_SPEED, GRAB_AREA, GRAB_AREA_MAX, GRAB_BACKOFF_MS, GRAB_CLOSE_MS, GRAB_CONFIRM_MS,
+    GRAB_HOME_MS, GRAB_HYSTERESIS_FRAC, GRAB_RELEASE_MS, GRAB_TURN_COUNT, GRAB_TURN_GAP_MS,
+    GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES,
+    MARGIN_PROXIMITY_GAIN, PRE_GRAB_CLAW_CYCLES, PRE_GRAB_CLAW_HOLD_MS, PROXIMITY_DAMP_MIN,
+    REFERENCE_FRAME_WIDTH, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS,
+    TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -86,6 +88,8 @@ pub struct ChassisConfig {
     /// 找桶旋转(接线反接补偿),让同一种补偿一致生效;正常接线保持 false。
     /// 抓取盲转方向由 `[grab] grab_turn_direction` 单独指定,不随本开关走。
     pub turn_reverse: bool,
+    /// 近距居中直行被静摩擦卡住时的温和助推速度(0 表示禁用助推)。
+    pub crawl_speed: i32,
 }
 
 impl Default for ChassisConfig {
@@ -112,6 +116,7 @@ impl Default for ChassisConfig {
             idle_speed: IDLE_SPEED,
             backward_speed: BACKWARD_SPEED,
             turn_reverse: false,
+            crawl_speed: CRAWL_SPEED,
         }
     }
 }
@@ -164,6 +169,10 @@ pub struct GrabConfig {
     pub grab_release_ms: u64,
     /// 爪子归位后回到追球前的等待时长。
     pub grab_home_ms: u64,
+    /// ChaseTennis 结束触发抓球前的调试爪子开合次数(0 表示跳过)。
+    pub pre_grab_claw_cycles: i32,
+    /// 调试爪子每次开合动作后的等待时长(毫秒)。
+    pub pre_grab_claw_hold_ms: u64,
 }
 
 impl Default for GrabConfig {
@@ -184,6 +193,8 @@ impl Default for GrabConfig {
             grab_close_ms: GRAB_CLOSE_MS,
             grab_release_ms: GRAB_RELEASE_MS,
             grab_home_ms: GRAB_HOME_MS,
+            pre_grab_claw_cycles: PRE_GRAB_CLAW_CYCLES,
+            pre_grab_claw_hold_ms: PRE_GRAB_CLAW_HOLD_MS,
         }
     }
 }
@@ -315,6 +326,10 @@ pub struct ArmConfig {
     pub grab_settle_close_ms: u64,
     /// grab() 第 3 步(抬起)后的等待。
     pub grab_settle_lift_ms: u64,
+    /// 程序启动初始化完成后爪子开合的次数(0 或负数时跳过)。
+    pub startup_claw_cycles: i32,
+    /// 启动爪子每次开合动作后的等待时长(毫秒)。
+    pub startup_claw_hold_ms: u64,
 }
 
 impl Default for ArmConfig {
@@ -337,6 +352,8 @@ impl Default for ArmConfig {
             grab_settle_pre_close_ms: 1500,
             grab_settle_close_ms: 1000,
             grab_settle_lift_ms: 1200,
+            startup_claw_cycles: STARTUP_CLAW_CYCLES,
+            startup_claw_hold_ms: STARTUP_CLAW_HOLD_MS,
         }
     }
 }
@@ -523,5 +540,28 @@ turn_pulse_speed = 33
             Config::default().grab.grab_turn_direction,
             GrabTurnDirection::Left
         );
+    }
+
+    /// 启动爪子开合参数:缺省关闭(0),TOML 覆盖可按需启用并调次数与等待时长。
+    #[test]
+    fn startup_claw_config_parses_and_defaults() {
+        let def = Config::default().arm;
+        assert_eq!(def.startup_claw_cycles, 0);
+        assert_eq!(def.startup_claw_hold_ms, 1000);
+        assert_eq!(Config::default().grab.pre_grab_claw_cycles, 0);
+
+        let cfg: Config = toml::from_str(
+            "[arm]\nstartup_claw_cycles = 5\nstartup_claw_hold_ms = 600\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.arm.startup_claw_cycles, 5);
+        assert_eq!(cfg.arm.startup_claw_hold_ms, 600);
+
+        let example: Config = toml::from_str(include_str!("../akars.example.toml"))
+            .expect("akars.example.toml 解析失败");
+        assert_eq!(example.arm.startup_claw_cycles, 0);
+        assert_eq!(example.arm.startup_claw_hold_ms, 1000);
+        assert_eq!(example.grab.pre_grab_claw_cycles, 0);
+        assert_eq!(example.grab.pre_grab_claw_hold_ms, 1000);
     }
 }
