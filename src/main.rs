@@ -623,7 +623,9 @@ fn parse_serve_cli(args: impl Iterator<Item = String>) -> Result<WebConfig, Stri
             "--motor" => config.motor_device = take_value(&mut args, "--motor")?,
             "--arm" => config.arm_device = take_value(&mut args, "--arm")?,
             "--config" => config.config_path = PathBuf::from(take_value(&mut args, "--config")?),
+            "--dir" => config.file_dir = Some(PathBuf::from(take_value(&mut args, "--dir")?)),
             "--mock" => config.mock = true,
+            "--no-hw" => config.no_hw = true,
             value if value.starts_with('-') => {
                 return Err(format!("unknown serve option: {value}"));
             }
@@ -725,7 +727,7 @@ fn take_value(
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  akars <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--classes N] [--conf X] [--iou X]\n  akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n  akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n  akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N]\n  akars armtest <servo0> <servo1> <servo2> [--arm DEV] [--time MS] [--config PATH]\n  akars motortest [--motor DEV] [--speed N] [--config PATH]"
+        "Usage:\n  akars <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--classes N] [--conf X] [--iou X]\n  akars serve [--listen HOST:PORT] [--dir PATH] [--no-hw] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n  akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n  akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N]\n  akars armtest <servo0> <servo1> <servo2> [--arm DEV] [--time MS] [--config PATH]\n  akars motortest [--motor DEV] [--speed N] [--config PATH]"
     );
 }
 
@@ -743,7 +745,7 @@ fn print_detect_usage() {
 
 fn print_web_usage() {
     eprintln!(
-        "Usage: akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n\nDefaults:\n  --listen 0.0.0.0:8080\n  --motor /dev/ttyS3\n  --arm /dev/ttyS2\n  --config /root/akars.toml"
+        "Usage: akars serve [--listen HOST:PORT] [--dir PATH] [--no-hw] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n\nWith --dir PATH, enables GET /api/files and PUT/POST /api/files/{{name}} for\natomic remote file uploads (e.g. pushing akars and akars.toml over Wi-Fi).\nWith --no-hw, skips opening motor/arm serial ports so it works purely as a\nfile-transfer receiver.\n\nDefaults:\n  --listen 0.0.0.0:8080\n  --motor /dev/ttyS3\n  --arm /dev/ttyS2\n  --config /root/akars.toml"
     );
 }
 

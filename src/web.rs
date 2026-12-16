@@ -1,15 +1,20 @@
 use crate::arm::{Arm, GrabVerdict};
 use crate::config::DEFAULT_CONFIG_PATH;
 use crate::motor::{Motor, MotorConfig};
-use axum::extract::{Query, State};
-use axum::response::Html;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// 远程上传单文件体积上限（32 MiB，足够容纳未 strip 的调试版 `akars`）。
+const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct WebConfig {
@@ -17,6 +22,10 @@ pub struct WebConfig {
     pub motor_device: String,
     pub arm_device: String,
     pub mock: bool,
+    /// 跳过串口电机/机械臂初始化，仅作纯 Wi-Fi 远程传文件服务使用。
+    pub no_hw: bool,
+    /// 允许通过 `PUT/POST /api/files/{name}` 远程写入的目录（例如板端 `/root`）。
+    pub file_dir: Option<PathBuf>,
     /// 底盘/机械臂运动参数的 TOML 配置文件路径。
     pub config_path: PathBuf,
 }
@@ -28,6 +37,8 @@ impl Default for WebConfig {
             motor_device: "/dev/ttyS3".to_string(),
             arm_device: "/dev/ttyS2".to_string(),
             mock: false,
+            no_hw: false,
+            file_dir: None,
             config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
         }
     }
@@ -41,6 +52,7 @@ struct AppState {
 
 struct HardwareState {
     mock: bool,
+    no_hw: bool,
     motor: Option<Motor>,
     arm: Option<Arm>,
     motor_error: Option<String>,
@@ -97,12 +109,42 @@ struct ArmActionRequest {
     time_ms: Option<i32>,
 }
 
+#[derive(Serialize)]
+struct FileEntry {
+    name: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct FileListResponse {
+    ok: bool,
+    dir: String,
+    files: Vec<FileEntry>,
+}
+
+#[derive(Serialize)]
+struct UploadResponse {
+    ok: bool,
+    file: String,
+    bytes: usize,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
 pub async fn serve(config: WebConfig) -> io::Result<()> {
     let hardware = HardwareState::open(&config);
     let app_state = AppState {
         config: config.clone(),
         hardware: Arc::new(Mutex::new(hardware)),
     };
+
+    let upload_router = Router::new()
+        .route("/api/files/{name}", post(upload_file).put(upload_file))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
 
     let app = Router::new()
         .route("/", get(index))
@@ -111,13 +153,150 @@ pub async fn serve(config: WebConfig) -> io::Result<()> {
         .route("/api/drive", post(drive))
         .route("/api/arm/action", post(arm_action))
         .route("/api/reconnect", post(reconnect))
+        .route("/api/files", get(list_files))
+        .merge(upload_router)
         .with_state(app_state);
 
+    if let Some(dir) = &config.file_dir {
+        eprintln!("[web] remote file upload enabled for {}", dir.display());
+    }
     eprintln!("[web] listening on http://{}", config.listen);
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     axum::serve(listener, app)
         .await
-        .map_err(|err| io::Error::new(io::ErrorKind::Other, err))
+        .map_err(io::Error::other)
+}
+
+async fn list_files(State(state): State<AppState>) -> Response {
+    let Some(dir) = &state.config.file_dir else {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "file upload disabled; start with --dir PATH",
+        );
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            if validate_filename(name).is_ok() {
+                files.push(FileEntry {
+                    name: name.to_string(),
+                    bytes: meta.len(),
+                });
+            }
+        }
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Json(FileListResponse {
+        ok: true,
+        dir: dir.display().to_string(),
+        files,
+    })
+    .into_response()
+}
+
+async fn upload_file(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(dir) = &state.config.file_dir else {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "file upload disabled; start with --dir PATH",
+        );
+    };
+    let bytes = body.as_ref();
+    match store_uploaded_file(dir, &name, bytes) {
+        Ok(path) => {
+            eprintln!("[web] uploaded {} ({} bytes)", path.display(), bytes.len());
+            Json(UploadResponse {
+                ok: true,
+                file: name,
+                bytes: bytes.len(),
+                path: path.display().to_string(),
+            })
+            .into_response()
+        }
+        Err((status, msg)) => api_error(status, msg),
+    }
+}
+
+fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ErrorBody {
+            error: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+/// 只允许写入目标目录下的单个安全文件名（禁止路径穿越和隐藏临时文件）。
+fn validate_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 128 {
+        return Err("invalid filename length".to_string());
+    }
+    if name.starts_with('.') || name.contains('/') || name.contains('\\') {
+        return Err("filename must not contain path separators or leading dot".to_string());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("filename contains disallowed characters".to_string());
+    }
+    Ok(())
+}
+
+/// 原子写盘（临时文件 → `sync_all` → 可执行权限 → `rename` → 目录 `sync_all`），
+/// 避免传输中断或覆盖正在运行的 ELF 时出现半截文件。
+fn store_uploaded_file(
+    dir: &FsPath,
+    name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, (StatusCode, String)> {
+    validate_filename(name).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dest = dir.join(name);
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let is_elf = bytes.len() >= 4 && &bytes[0..4] == b"\x7fELF";
+            let mode = if name == "akars" || is_elf { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        std::fs::rename(&tmp, &dest)?;
+        if let Ok(dir_fd) = std::fs::File::open(dir) {
+            let _ = dir_fd.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
+    }
+    Ok(dest)
 }
 
 async fn index() -> Html<&'static str> {
@@ -201,6 +380,7 @@ impl HardwareState {
     fn open(config: &WebConfig) -> Self {
         let mut state = Self {
             mock: config.mock,
+            no_hw: config.no_hw,
             motor: None,
             arm: None,
             motor_error: None,
@@ -222,6 +402,10 @@ impl HardwareState {
         self.motor_error = None;
         self.arm_error = None;
 
+        if config.no_hw {
+            self.last_action = "file-transfer only (--no-hw)".to_string();
+            return;
+        }
         if self.mock {
             self.last_action = "mock hardware ready".to_string();
             return;
@@ -249,7 +433,7 @@ impl HardwareState {
     }
 
     fn ready(&self) -> bool {
-        self.mock || (self.motor.is_some() && self.arm.is_some())
+        self.mock || self.no_hw || (self.motor.is_some() && self.arm.is_some())
     }
 
     fn snapshot(&self) -> StatusSnapshot {
@@ -806,3 +990,49 @@ const INDEX_HTML: &str = r#"<!doctype html>
   </script>
 </body>
 </html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::{store_uploaded_file, validate_filename};
+    use axum::http::StatusCode;
+
+    #[test]
+    fn validate_filename_blocks_traversal_and_bad_chars() {
+        assert!(validate_filename("akars").is_ok());
+        assert!(validate_filename("akars.toml").is_ok());
+        assert!(validate_filename("yolov8n_tennis_v4.cvimodel").is_ok());
+
+        for bad in ["", ".", "..", ".hidden", "../akars", "a/b", "a\\b", "a b", "x;y"] {
+            assert!(validate_filename(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn store_uploaded_file_writes_atomically_and_marks_elf_executable() {
+        let dir = std::env::temp_dir().join(format!("akars-upload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cfg_path = store_uploaded_file(&dir, "akars.toml", b"[motor]\nspeed_scale = 50\n")
+            .expect("toml upload");
+        assert_eq!(cfg_path, dir.join("akars.toml"));
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "[motor]\nspeed_scale = 50\n"
+        );
+
+        let bin_path =
+            store_uploaded_file(&dir, "akars", b"\x7fELFfakebinary").expect("elf upload");
+        assert_eq!(bin_path, dir.join("akars"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bin_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        let err = store_uploaded_file(&dir, "../escape", b"x").unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

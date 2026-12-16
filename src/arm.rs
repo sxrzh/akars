@@ -78,15 +78,17 @@ impl Arm {
     pub fn set_angle(&mut self, servo_id: i32, angle: f32, time_ms: i32) {
         let clamped = angle.clamp(0.0, config::get().arm.angle_max);
         let pulse = angle_to_pulse(clamped);
-        self.send_command(&format!("#{servo_id:03}P{pulse:04}T{time_ms}!"));
+        self.send_command(&format_move_command(servo_id, pulse, time_ms));
     }
 
     pub fn release_torque(&mut self, servo_id: i32) {
-        self.send_command(&format!("#{servo_id:03}PULK"));
+        let id = servo_id.clamp(0, 254);
+        self.send_command(&format!("#{id:03}PULK!"));
     }
 
     pub fn restore_torque(&mut self, servo_id: i32) {
-        self.send_command(&format!("#{servo_id:03}PULR"));
+        let id = servo_id.clamp(0, 254);
+        self.send_command(&format!("#{id:03}PULR!"));
     }
 
     /// 跑完整条抓取序列,并返回夹爪闭合后的判定(见 [`GrabVerdict`])。
@@ -300,6 +302,18 @@ fn claw_verdict_from_pulse(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVe
     }
 }
 
+/// 格式化 ZP10S/ZL-ZP10S 舵机移动指令：`#<ID:03>P<pulse:04>T<time:04>!`。
+///
+/// 协议要求脉宽 `P` 与运动时间 `T` 均严格占 4 位十进制数字（例如 900ms 必须发 `T0900`
+/// 而非 `T900`）；3 位时长会被舵机固件静默丢弃，导致舵机完全不动。
+pub(crate) fn format_move_command(servo_id: i32, pulse: i32, time_ms: i32) -> String {
+    let id = servo_id.clamp(0, 254);
+    let a = config::get().arm;
+    let pulse = pulse.clamp(a.pulse_min, a.pulse_max);
+    let time_ms = time_ms.clamp(0, 9999);
+    format!("#{id:03}P{pulse:04}T{time_ms:04}!")
+}
+
 fn angle_to_pulse(angle: f32) -> i32 {
     let a = config::get().arm;
     let span = (a.pulse_max - a.pulse_min) as f32;
@@ -314,9 +328,20 @@ fn sleep_ms(ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        angle_to_pulse, claw_verdict_from_pulse, parse_position_reply, pulse_to_angle, GrabVerdict,
+        angle_to_pulse, claw_verdict_from_pulse, format_move_command, parse_position_reply,
+        pulse_to_angle, GrabVerdict,
     };
     use crate::config;
+
+    #[test]
+    fn move_command_always_pads_pulse_and_time_to_four_digits() {
+        // ZP10S/ZL-ZP10S 协议要求 #<ID:03>P<4位>T<4位>!；3 位 T900 会被固件静默丢弃。
+        assert_eq!(format_move_command(2, 1537, 900), "#002P1537T0900!");
+        assert_eq!(format_move_command(1, 648, 50), "#001P0648T0050!");
+        assert_eq!(format_move_command(0, 1389, 1000), "#000P1389T1000!");
+        assert_eq!(format_move_command(2, 500, 0), "#002P0500T0000!");
+        assert_eq!(format_move_command(2, 2500, 12000), "#002P2500T9999!");
+    }
 
     #[test]
     fn converts_angles_to_pulses() {

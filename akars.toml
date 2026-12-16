@@ -57,7 +57,7 @@ chase_bucket = true
 search_speed = 42
 approach_speed_far = 75
 approach_speed = 50
-brake_speed = 26
+brake_speed = 42         # 制动区蠕行速度(27% PWM,高于26%静摩擦下限;原26在speed_scale=50下仅20%会原地卡死)
 area_brake = 0.45
 area_deposit = 0.74
 max_bias = 14

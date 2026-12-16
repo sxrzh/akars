@@ -55,6 +55,16 @@ pub(crate) const BUCKET_BRAKE_SPD: i32 = 22;
 /// （来源：`robot.rs` 接近速度分级那段的实测结论，值 20 → 26% PWM）。
 /// 这条是**护栏不是参数**：不顺配置文件下发，两级速度都按它钳制（见 `approach_speeds`）。
 const MIN_MOVING_SPEED: i32 = 20;
+/// 制动区最低实效 PWM（%）：对齐本车持续滚动下限（`chase_speed_near=40 -> 26% PWM`），
+/// 防止低 `speed_scale`（如 50%）下 `brake_speed=26 -> 20% PWM` 落入静摩擦死区原地卡死。
+const BUCKET_MIN_APPROACH_PWM: i16 = 26;
+/// 趋近阶段基于桶检测框判断画面停滞的容差：连续 `BUCKET_STALL_FRAMES` 帧内面积与中心
+/// 几乎未变，说明车轮未动（不受相机单像素噪点/频闪影响）。
+const BUCKET_BOX_STALL_AREA_EPS: f32 = 0.015;
+const BUCKET_BOX_STALL_CX_EPS: i32 = 10;
+/// 亮度网格每个采样点做块平均时的半径（`[c-4..=c+4]` 即 9×9 像素块，以 `c` 为中心，
+/// 既带来 9× 噪点抑制，又避免偶数对称窗口在边界上精确抵消）。
+const LUMA_PATCH_HALF: usize = 4;
 
 /// 三级趋近速度（远距快跑 / 中距趋近 / 近距制动）的加载期归一化。
 ///
@@ -151,11 +161,23 @@ impl LumaSnapshot {
         }
         let mut samples = [0u8; LUMA_GRID_LEN];
         for gy in 0..LUMA_GRID_H {
-            let y = (gy * h + h / 2) / LUMA_GRID_H;
-            let row = y * w;
+            let cy = (gy * h + h / 2) / LUMA_GRID_H;
+            let y0 = cy.saturating_sub(LUMA_PATCH_HALF);
+            let y1 = (cy + LUMA_PATCH_HALF + 1).min(h).max(y0 + 1).min(h);
             for gx in 0..LUMA_GRID_W {
-                let x = (gx * w + w / 2) / LUMA_GRID_W;
-                samples[gy * LUMA_GRID_W + gx] = pixels[row + x];
+                let cx = (gx * w + w / 2) / LUMA_GRID_W;
+                let x0 = cx.saturating_sub(LUMA_PATCH_HALF);
+                let x1 = (cx + LUMA_PATCH_HALF + 1).min(w).max(x0 + 1).min(w);
+                let mut sum: u32 = 0;
+                let mut count: u32 = 0;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        sum += pixels[row + x] as u32;
+                        count += 1;
+                    }
+                }
+                samples[gy * LUMA_GRID_W + gx] = (sum / count.max(1)) as u8;
             }
         }
         Some(Self { samples })
@@ -194,6 +216,43 @@ impl MotionStallKick {
     #[cfg(test)]
     pub(crate) fn is_kicking(&self) -> bool {
         self.kick_until.is_some()
+    }
+
+    /// 由外部停滞信号（例如桶检测框长时间未变化）复用同一助推与冷却窗口触发脱困助推。
+    pub(crate) fn trigger_kick(
+        &mut self,
+        commanded_speed: i32,
+        min_kick_speed: i32,
+        motor: &Motor,
+        now: Instant,
+    ) -> Option<i32> {
+        if let Some(until) = self.kick_until {
+            if now < until {
+                let kick_speed =
+                    motor.breakaway_speed(min_kick_speed.max(commanded_speed), BREAKAWAY_TARGET_PWM);
+                if kick_speed > commanded_speed {
+                    return Some(kick_speed);
+                }
+            }
+            return None;
+        }
+        if let Some(cooldown) = self.cooldown_until {
+            if now < cooldown {
+                return None;
+            }
+            self.cooldown_until = None;
+        }
+        if commanded_speed <= 0 || min_kick_speed <= 0 {
+            return None;
+        }
+        let kick_speed =
+            motor.breakaway_speed(min_kick_speed.max(commanded_speed), BREAKAWAY_TARGET_PWM);
+        if kick_speed <= commanded_speed {
+            return None;
+        }
+        self.kick_until = Some(now + Duration::from_millis(STALL_KICK_MS));
+        self.cooldown_until = Some(now + Duration::from_millis(STALL_KICK_MS + STALL_COOLDOWN_MS));
+        Some(kick_speed)
     }
 
     /// 推进一帧静止检测；若连续 `frames_trigger` 帧画面几乎未动，返回助推速度。
@@ -761,9 +820,41 @@ fn uf_find(parent: &mut [i32], mut x: usize) -> usize {
 /// `cx` 与 `half_w` 都在全分辨率坐标系里。`polarity` 来自 `[chassis] turn_reverse`：
 /// 轮子通道与物理左右反接的底盘用它把差速镜像，使修正朝物理上正确的一侧；
 /// 死区/幅值/速度档与极性无关。
+#[cfg(test)]
 fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32) -> (i32, i32) {
+    bucket_approach_command_with_brake_floor(area_ratio, cx, half_w, polarity, MIN_MOVING_SPEED)
+}
+
+/// 结合实际电机缩放 `motor` 的趋近指令：保证制动区蠕行速度实效 PWM ≥ `BUCKET_MIN_APPROACH_PWM`，
+/// 防止低 `speed_scale` 下静摩擦把车钉在制动区里。
+fn approach_command_for_motor(
+    area_ratio: f32,
+    cx: i32,
+    half_w: i32,
+    polarity: i32,
+    motor: &Motor,
+) -> (i32, i32) {
+    let min_brake = motor.breakaway_speed(
+        config::get().bucket.brake_speed.clamp(MIN_MOVING_SPEED, 100),
+        BUCKET_MIN_APPROACH_PWM,
+    );
+    bucket_approach_command_with_brake_floor(area_ratio, cx, half_w, polarity, min_brake)
+}
+
+fn bucket_approach_command_with_brake_floor(
+    area_ratio: f32,
+    cx: i32,
+    half_w: i32,
+    polarity: i32,
+    min_brake_spd: i32,
+) -> (i32, i32) {
     let cfg = config::get().bucket;
-    let (far_spd, approach_spd, brake_spd) = approach_speeds(&cfg);
+    let (raw_far_spd, raw_approach_spd, raw_brake_spd) = approach_speeds(&cfg);
+    let brake_spd = raw_brake_spd
+        .max(min_brake_spd.clamp(MIN_MOVING_SPEED, 100))
+        .min(100);
+    let approach_spd = raw_approach_spd.max(brake_spd);
+    let far_spd = raw_far_spd.max(approach_spd);
     let half_w = half_w.max(1);
     let off = cx - half_w;
     let raw_bias = if off.abs() <= cfg.center_dead_zone {
@@ -783,6 +874,44 @@ fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32)
     };
     let bias = raw_bias.clamp(-max_bias, max_bias) * polarity;
     ((spd + bias).clamp(-100, 100), (spd - bias).clamp(-100, 100))
+}
+
+/// 趋近阶段基于桶检测框 `(area_ratio, cx)` 的进展停滞监测（保持 `Copy`）。
+#[derive(Clone, Copy, Debug, Default)]
+struct BucketProgressStall {
+    anchor: Option<(f32, i32)>,
+    unchanged_frames: u16,
+}
+
+impl BucketProgressStall {
+    fn reset(&mut self) {
+        self.anchor = None;
+        self.unchanged_frames = 0;
+    }
+
+    fn step(&mut self, area_ratio: f32, cx: i32, commanded_speed: i32) -> bool {
+        if commanded_speed <= 0 {
+            self.anchor = Some((area_ratio, cx));
+            self.unchanged_frames = 0;
+            return false;
+        }
+        if let Some((prev_area, prev_cx)) = self.anchor {
+            if (area_ratio - prev_area).abs() < BUCKET_BOX_STALL_AREA_EPS
+                && (cx - prev_cx).abs() < BUCKET_BOX_STALL_CX_EPS
+            {
+                self.unchanged_frames = self.unchanged_frames.saturating_add(1);
+                if self.unchanged_frames >= BUCKET_STALL_FRAMES {
+                    self.unchanged_frames = 0;
+                    self.anchor = Some((area_ratio, cx));
+                    return true;
+                }
+                return false;
+            }
+        }
+        self.anchor = Some((area_ratio, cx));
+        self.unchanged_frames = 0;
+        false
+    }
 }
 
 // ── 状态机 ────────────────────────────────────────────────────────────────
@@ -859,8 +988,10 @@ pub struct BucketTrack {
     release_retries: u8,
     /// 抬臂出桶阶段确认舵机1未到位时的重发次数。
     lift_retries: u8,
-    /// 画面静止卡滞脱困监测（`Find` 与 `Approaching` 共用）。
+    /// 画面亮度静止卡滞脱困监测（`Find` 与 `Approaching` 共用）。
     stall: MotionStallKick,
+    /// 趋近阶段桶检测框进展停滞监测（兜底亮度噪点/频闪）。
+    progress_stall: BucketProgressStall,
 }
 
 impl Default for BucketTrack {
@@ -874,6 +1005,7 @@ impl Default for BucketTrack {
             release_retries: 0,
             lift_retries: 0,
             stall: MotionStallKick::default(),
+            progress_stall: BucketProgressStall::default(),
         }
     }
 }
@@ -909,6 +1041,7 @@ impl BucketTrack {
         self.release_retries = 0;
         self.lift_retries = 0;
         self.stall.reset();
+        self.progress_stall.reset();
     }
 
     /// 收尾：清干净状态并把控制权交回追球。
@@ -921,6 +1054,7 @@ impl BucketTrack {
         self.release_retries = 0;
         self.lift_retries = 0;
         self.stall.reset();
+        self.progress_stall.reset();
         eprintln!("[bucket] done -> back to chase");
         BucketOutcome::Finished
     }
@@ -950,7 +1084,7 @@ impl BucketTrack {
                     motor.brake();
                     return BucketOutcome::Busy;
                 }
-                // 停稳 → 立即张开夹爪（600ms 行程，配合提前开角检测缩短桶前等待）。
+                // 停稳 → 立即张开夹爪（BUCKET_DEPOSIT_MOVE_MS 行程，配合提前开角检测缩短桶前等待）。
                 motor.standby();
                 arm.release_timed(BUCKET_DEPOSIT_MOVE_MS);
                 self.release_retries = 0;
@@ -1051,7 +1185,7 @@ impl BucketTrack {
                 // 用 #001PRAD! 确认舵机1确实已抬出桶口：到位即刻提前进入合爪+倒车，未到位则补发抬臂。
                 let arm_cfg = config::get().arm;
                 if let Some(angle) = arm.arm_lift_angle_deg() {
-                    if (angle - arm_cfg.servo1_ready).abs() > 25.0 {
+                    if (angle - arm_cfg.servo1_ready).abs() > 30.0 {
                         if now >= until {
                             if self.lift_retries < 2 {
                                 self.lift_retries += 1;
@@ -1143,6 +1277,7 @@ impl BucketTrack {
 
             BucketPhase::Backoff { until } => {
                 self.stall.reset();
+                self.progress_stall.reset();
                 // 离开桶沿：用至少 34% 实效 PWM 的脱困速度直线倒车，确保真正拉开与桶的距离再原地旋转。
                 if now < until {
                     let base = config::get().chassis.backward_speed;
@@ -1168,6 +1303,7 @@ impl BucketTrack {
                         self.confirm += 1;
                         self.lost = 0;
                         self.stall.reset();
+                        self.progress_stall.reset();
                         // 确认期内站定不动，别边转边确认。
                         motor.standby();
                         if self.confirm >= cfg.confirm_frames {
@@ -1236,6 +1372,7 @@ impl BucketTrack {
                     None => {
                         self.lost += 1;
                         self.stall.reset();
+                        self.progress_stall.reset();
                         if self.lost > cfg.lost_frames {
                             self.phase = BucketPhase::Find;
                             self.confirm = 0;
@@ -1258,6 +1395,7 @@ impl BucketTrack {
                         self.lost = 0;
                         if r.area_ratio >= cfg.area_deposit {
                             self.stall.reset();
+                            self.progress_stall.reset();
                             self.phase = BucketPhase::Braking {
                                 until: now + Duration::from_millis(cfg.brake_ms),
                             };
@@ -1268,14 +1406,16 @@ impl BucketTrack {
                                 r.area_ratio, cfg.brake_ms
                             );
                         } else {
-                            let (base_l, base_r) = bucket_approach_command(
+                            let (base_l, base_r) = approach_command_for_motor(
                                 r.area_ratio,
                                 r.cx,
                                 width / 2,
                                 turn_polarity(),
+                                motor,
                             );
                             let base_mag = base_l.abs().max(base_r.abs());
-                            let kick = self.stall.step(
+                            let box_stalled = self.progress_stall.step(r.area_ratio, r.cx, base_mag);
+                            let kick = if let Some(kick_spd) = self.stall.step(
                                 frame.pixels,
                                 width,
                                 height,
@@ -1284,14 +1424,23 @@ impl BucketTrack {
                                 BUCKET_STALL_FRAMES,
                                 motor,
                                 now,
-                            );
-                            let (l, rr) = if let Some(kick_spd) = kick {
+                            ) {
+                                Some((kick_spd, "luma"))
+                            } else if box_stalled {
+                                self.stall
+                                    .trigger_kick(base_mag, cfg.brake_speed, motor, now)
+                                    .map(|kick_spd| (kick_spd, "bucket-box"))
+                            } else {
+                                None
+                            };
+                            let (l, rr) = if let Some((kick_spd, reason)) = kick {
                                 let bias = (base_l - base_r) / 2;
                                 let kl = (kick_spd + bias).clamp(20, 100);
                                 let kr = (kick_spd - bias).clamp(20, 100);
                                 eprintln!(
-                                    "[bucket] approach: stalled (area={:.3}) -> kick L={kl} R={kr} (pwm={}%)",
+                                    "[bucket] approach: stalled ({reason}, area={:.3}, cx={}) -> kick L={kl} R={kr} (pwm={}%)",
                                     r.area_ratio,
+                                    r.cx,
                                     motor.effective_pwm(kick_spd)
                                 );
                                 (kl, kr)
@@ -2160,5 +2309,112 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn approach_lifts_low_brake_speed_above_static_friction_under_scale_50() {
+        // speed_scale=50, min_speed=22 时 brake_speed=26 实效仅 20% PWM，会卡在静摩擦死区；
+        // approach_command_for_motor 应把它抬到 ≥26% PWM（逻辑速度 40）。
+        let motor = Motor::mock_with_scale(50, 22);
+        let raw_pwm = motor.effective_pwm(26);
+        assert!(
+            raw_pwm < BUCKET_MIN_APPROACH_PWM,
+            "前置条件: 26 映射后仅 {raw_pwm}%"
+        );
+        let (l, r) = approach_command_for_motor(0.50, W / 2, W / 2, 1, &motor);
+        assert!(
+            motor.effective_pwm(l) >= BUCKET_MIN_APPROACH_PWM
+                && motor.effective_pwm(r) >= BUCKET_MIN_APPROACH_PWM,
+            "制动区速度应高于静摩擦下限，实得 L={l}({}%) R={r}({}%)",
+            motor.effective_pwm(l),
+            motor.effective_pwm(r)
+        );
+    }
+
+    #[test]
+    fn approach_triggers_stall_kick_when_bucket_box_stops_changing() {
+        // 模拟 18-37-56Z 现场：即使相机画面有噪点/频闪导致亮度差偏大，只要桶检测框连续
+        // BUCKET_STALL_FRAMES 帧面积与中心几乎不变，也应触发脱困助推。
+        let mut track = BucketTrack::default();
+        let mut motor = Motor::mock_with_scale(50, 22);
+        let mut arm = Arm::mock();
+        let t0 = Instant::now();
+        track.start();
+
+        // 先通过 Find 连续 3 帧确认进入 Approaching。
+        let small = small_bucket_frame();
+        for i in 0..BUCKET_CONFIRM_CNT {
+            track.step(
+                FrameView {
+                    pixels: &small,
+                    width: W,
+                    height: H,
+                    planar: PlanarFormat::I420,
+                },
+                &mut motor,
+                &mut arm,
+                t0 + Duration::from_millis(50 * i as u64),
+            );
+        }
+        assert_eq!(track.phase(), BucketPhase::Approaching);
+
+        // 构造面积 ≈0.50（落在制动区且 < area_deposit=0.90）的静止桶帧，
+        // 并交替注入微弱像素跳变模拟相机频闪噪点（每帧亮度差 ≥ 3.0 > 2.5）。
+        let frame_a = synthetic(W as usize, H as usize, PlanarFormat::I420, &[(0, 0, 640, 240)]);
+        let mut frame_b = frame_a.clone();
+        for px in &mut frame_b[..(W * H) as usize] {
+            *px = px.saturating_add(5);
+        }
+
+        let mut kicked = false;
+        for i in 0..=(BUCKET_STALL_FRAMES + 2) {
+            let pixels = if i % 2 == 0 { &frame_a } else { &frame_b };
+            track.step(
+                FrameView {
+                    pixels,
+                    width: W,
+                    height: H,
+                    planar: PlanarFormat::I420,
+                },
+                &mut motor,
+                &mut arm,
+                t0 + Duration::from_millis(50 * (i as u64 + 5)),
+            );
+            if track.stall.is_kicking() {
+                kicked = true;
+                break;
+            }
+        }
+        assert!(kicked, "桶检测框连续不变时应触发脱困助推");
+    }
+
+    #[test]
+    fn luma_snapshot_block_average_smooths_single_pixel_noise() {
+        let w = 640usize;
+        let h = 480usize;
+        let y_len = w * h;
+        let f1 = vec![128u8; y_len * 2];
+        // 在每块内注入高反差棋盘噪点（+6/-6），块平均应将其完全抵消。
+        let mut f2 = f1.clone();
+        for y in 0..h {
+            for x in 0..w {
+                if (x + y) % 2 == 0 {
+                    f2[y * w + x] = 134;
+                } else {
+                    f2[y * w + x] = 122;
+                }
+            }
+        }
+        let s1 = LumaSnapshot::capture(&f1, w as i32, h as i32).unwrap();
+        let s2 = LumaSnapshot::capture(&f2, w as i32, h as i32).unwrap();
+        assert!(
+            s1.mean_abs_diff(&s2) < 0.5,
+            "块平均应抑制单像素噪点，实得 diff={}",
+            s1.mean_abs_diff(&s2)
+        );
+        // 真正整体位移/亮度变化时仍应明显超过阈值。
+        let f3 = vec![140u8; y_len * 2];
+        let s3 = LumaSnapshot::capture(&f3, w as i32, h as i32).unwrap();
+        assert!(s1.mean_abs_diff(&s3) >= STALL_LUMA_DIFF_THRESH);
     }
 }
