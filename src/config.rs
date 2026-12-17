@@ -591,6 +591,12 @@ turn_pulse_speed = 33
             local_cfg.bucket.search_direction,
             BucketSearchDirection::Left
         );
+        // 起步/中距逐级减速到近距慢档，且近距阈值留足提前量防止冲过球。
+        assert!(local_cfg.chassis.chase_speed_far > local_cfg.chassis.chase_speed_mid);
+        assert!(local_cfg.chassis.chase_speed_mid > local_cfg.chassis.chase_speed_near);
+        assert!(local_cfg.chassis.chase_far_area < local_cfg.chassis.chase_mid_area);
+        assert!(local_cfg.chassis.chase_mid_area < local_cfg.chassis.turn_inplace_area);
+        assert!(local_cfg.chassis.turn_inplace_area < local_cfg.grab.grab_area);
         let example_cfg: Config = toml::from_str(include_str!("../akars.example.toml"))
             .expect("akars.example.toml 解析失败");
         assert_eq!(
