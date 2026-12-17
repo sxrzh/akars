@@ -56,10 +56,10 @@ bucket_color = "red"
 chase_bucket = true
 search_speed = 42
 search_direction = "left"  # 找桶原地旋转方向:left 左转 / right 右转
-approach_speed_far = 75
-approach_speed = 50
-brake_speed = 42         # 制动区蠕行速度(27% PWM,高于26%静摩擦下限;原26在speed_scale=50下仅20%会原地卡死)
-area_brake = 0.45
+approach_speed_far = 100 # 远距全速走向桶(当前 speed_scale=50 下的 50% PWM 上限)
+approach_speed = 66      # 中距减速档(36% PWM,面积≥0.275 开始降速)
+brake_speed = 42         # 制动区蠕行速度(27% PWM,防止冲过;高于26%静摩擦下限)
+area_brake = 0.55        # 桶面积比 ≥ 此值进入近桶制动区(缩短桶前慢爬距离,仍留约16%距离缓冲防冲过)
 area_deposit = 0.74
 max_bias = 14
 brake_ms = 200

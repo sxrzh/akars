@@ -597,6 +597,11 @@ turn_pulse_speed = 33
         assert!(local_cfg.chassis.chase_far_area < local_cfg.chassis.chase_mid_area);
         assert!(local_cfg.chassis.chase_mid_area < local_cfg.chassis.turn_inplace_area);
         assert!(local_cfg.chassis.turn_inplace_area < local_cfg.grab.grab_area);
+        // 追桶速度远→中→近逐级递减，且近桶慢速保留足够安全余量防止冲过。
+        assert!(local_cfg.bucket.approach_speed_far > local_cfg.bucket.approach_speed);
+        assert!(local_cfg.bucket.approach_speed > local_cfg.bucket.brake_speed);
+        assert!(local_cfg.bucket.brake_speed >= 40);
+        assert!(local_cfg.bucket.area_brake < local_cfg.bucket.area_deposit);
         let example_cfg: Config = toml::from_str(include_str!("../akars.example.toml"))
             .expect("akars.example.toml 解析失败");
         assert_eq!(
