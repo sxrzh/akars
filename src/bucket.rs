@@ -83,7 +83,8 @@ pub(crate) const BUCKET_K_TURN: f32 = 20.0;
 pub(crate) const BUCKET_MAX_BIAS: i32 = 8;
 /// 中心死区（全分辨率像素）。注意它比追球的死区紧得多：桶是大目标，不需要亚像素级对准。
 pub(crate) const BUCKET_CENTER_DEAD_ZONE: i32 = 15;
-/// 找不到桶时原地右转的速度。**故意不用参考的 12**，见文件头注释。
+/// 找不到桶时原地旋转搜索的速度（默认向左转，方向见 `[bucket] search_direction`）。
+/// **故意不用参考的 12**，见文件头注释。
 pub(crate) const BUCKET_SEARCH_SPD: i32 = 24;
 /// 趋近中连续多少帧看不到桶 → 退回搜索。
 pub(crate) const BUCKET_LOST_FRAMES: i32 = 10;
@@ -320,6 +321,19 @@ fn turn_polarity() -> i32 {
         -1
     } else {
         1
+    }
+}
+
+/// 找桶阶段左右轮目标速度：按 `[bucket] search_direction` 旋转，并经过
+/// `[chassis] turn_reverse` 极性镜像，确保与物理左/右一致。
+fn bucket_find_wheels(
+    speed: i32,
+    direction: config::BucketSearchDirection,
+    polarity: i32,
+) -> (i32, i32) {
+    match direction {
+        config::BucketSearchDirection::Left => (-polarity * speed, polarity * speed),
+        config::BucketSearchDirection::Right => (polarity * speed, -polarity * speed),
     }
 }
 
@@ -1324,8 +1338,8 @@ impl BucketTrack {
                     None => {
                         self.confirm = 0;
                         self.lost += 1;
-                        // 参考固定右转；不按"最后看到的一侧"回摆，因为桶可能从未出现过。
-                        // 轮速过极性镜像后，日志里的"右转"始终指物理右转，与丢球搜索一致。
+                        // 按 `[bucket] search_direction`（默认左转）原地旋转扫桶；
+                        // 轮速经过 `[chassis] turn_reverse` 极性镜像，使日志里的左/右始终对应物理方向。
                         let p = turn_polarity();
                         let kick = self.stall.step(
                             frame.pixels,
@@ -1344,7 +1358,8 @@ impl BucketTrack {
                                 motor.effective_pwm(spd)
                             );
                         }
-                        motor.drive(p * spd, -p * spd);
+                        let (l, r) = bucket_find_wheels(spd, cfg.search_direction, p);
+                        motor.drive(l, r);
                         if self.lost % BUCKET_FIND_HUE_LOG_FRAMES == 0 {
                             if let Some((h, s, v, n)) =
                                 bucket_color_stats(frame.pixels, width, height, planar)
@@ -1357,7 +1372,8 @@ impl BucketTrack {
                             }
                         } else if verbose || heartbeat {
                             eprintln!(
-                                "[bucket] find: searching right spd={spd} lost={} elapsed={}ms",
+                                "[bucket] find: searching {} spd={spd} lost={} elapsed={}ms",
+                                cfg.search_direction.label(),
                                 self.lost,
                                 now.saturating_duration_since(started).as_millis()
                             );
@@ -2416,5 +2432,40 @@ mod tests {
         let f3 = vec![140u8; y_len * 2];
         let s3 = LumaSnapshot::capture(&f3, w as i32, h as i32).unwrap();
         assert!(s1.mean_abs_diff(&s3) >= STALL_LUMA_DIFF_THRESH);
+    }
+
+    #[test]
+    fn find_turns_left_by_default_and_respects_polarity() {
+        let spd = 42;
+        assert_eq!(
+            bucket_find_wheels(spd, config::BucketSearchDirection::Left, 1),
+            (-42, 42),
+            "默认向左旋转找桶时应左轮后退、右轮前进"
+        );
+        assert_eq!(
+            bucket_find_wheels(spd, config::BucketSearchDirection::Left, -1),
+            (42, -42),
+            "turn_reverse=true 时应镜像轮速以保持物理向左转"
+        );
+        assert_eq!(
+            bucket_find_wheels(spd, config::BucketSearchDirection::Right, 1),
+            (42, -42),
+            "配置为 right 时应左轮前进、右轮后退"
+        );
+
+        // 端到端验证 BucketTrack::step 在未见桶时确实向底盘下发向左转 PWM。
+        let mut rig = Rig {
+            track: BucketTrack::default(),
+            motor: Motor::mock_with_scale(100, 0),
+            arm: Arm::mock(),
+        };
+        rig.track.start();
+        let blank = no_bucket_frame();
+        rig.step(&blank, Instant::now());
+        let (left_pwm, right_pwm) = rig.motor.last_pwm.expect("Find 阶段应下发底盘转速");
+        assert!(
+            left_pwm < 0 && right_pwm > 0 && left_pwm.abs() == right_pwm.abs(),
+            "默认找桶应向左原地转，实得 left_pwm={left_pwm}, right_pwm={right_pwm}"
+        );
     }
 }

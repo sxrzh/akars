@@ -92,6 +92,7 @@ min_area_fullres = 1000        # 连通域最小面积(全分辨率像素数)
 confirm_frames = 3             # 连续看到桶多少帧才确认(防抖)
 lost_frames = 10               # 趋近中连续丢多少帧 → 退回搜索
 search_speed = 24              # 找不到桶时原地旋转速度(不能低于推得动整车的下限)
+search_direction = "left"      # 找桶原地旋转方向:left 左转(默认) / right 右转
 approach_speed_far = 75        # 趋近速度(远距快速档,面积 < area_brake×0.5;转向 bias 按比例同步放大)
 approach_speed = 50            # 趋近速度(中距档)
 brake_speed = 42               # 制动区(面积 ≥ area_brake)的蠕行速度(需高于底盘静摩擦下限,代码层亦会兜底抬高至 ≥26% PWM)

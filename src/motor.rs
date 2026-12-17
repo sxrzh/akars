@@ -40,6 +40,8 @@ pub struct Motor {
     port: Option<SerialPort>,
     speed_scale: i32,
     min_speed: i32,
+    #[cfg(test)]
+    pub(crate) last_pwm: Option<(i16, i16)>,
 }
 
 impl Motor {
@@ -57,6 +59,8 @@ impl Motor {
             port: Some(port),
             speed_scale: config.speed_scale,
             min_speed: config.min_speed,
+            #[cfg(test)]
+            last_pwm: None,
         };
         motor.cmd_init();
         eprintln!("[dbg][motor] CMD_INIT done, sending CMD_CONFIG");
@@ -108,6 +112,7 @@ impl Motor {
             port: None,
             speed_scale: 1,
             min_speed: 0,
+            last_pwm: None,
         }
     }
 
@@ -117,6 +122,7 @@ impl Motor {
             port: None,
             speed_scale,
             min_speed,
+            last_pwm: None,
         }
     }
 
@@ -149,6 +155,10 @@ impl Motor {
     pub fn drive(&mut self, left_speed: i32, right_speed: i32) {
         let left = to_pwm(map_deadzone(left_speed, self.min_speed), self.speed_scale);
         let right = to_pwm(map_deadzone(right_speed, self.min_speed), self.speed_scale);
+        #[cfg(test)]
+        {
+            self.last_pwm = Some((left, right));
+        }
         self.cmd_set_speeds(left, right);
     }
 
@@ -314,6 +324,7 @@ mod tests {
                 port: None,
                 speed_scale: scale,
                 min_speed,
+                last_pwm: None,
             };
             let spd = m.breakaway_speed(25, 34);
             assert!(

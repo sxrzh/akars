@@ -200,6 +200,27 @@ impl Default for GrabConfig {
     }
 }
 
+/// 找桶阶段原地旋转方向。因场地布局不同可能需要优先向左或向右扫桶，
+/// 缺省向左；旧配置文件缺省该字段时自动回退到 Left。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BucketSearchDirection {
+    /// 原地向左旋转找桶（左轮后退、右轮前进，经 `[chassis] turn_reverse` 镜像）。
+    #[default]
+    Left,
+    /// 原地向右旋转找桶（左轮前进、右轮后退，经 `[chassis] turn_reverse` 镜像）。
+    Right,
+}
+
+impl BucketSearchDirection {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
 /// 目标桶色。配置文件里只写颜色名(`bucket_color = "blue"`)。
 ///
 /// 色相窗口、饱和度/亮度下限是实现细节,放在 `bucket.rs` 的预设表里,由本枚举去查表 ——
@@ -238,6 +259,8 @@ pub struct BucketConfig {
     pub lost_frames: i32,
     /// 找不到桶时原地旋转搜索的速度。
     pub search_speed: i32,
+    /// 找不到桶时原地旋转搜索的方向：left 左转（默认）、right 右转。
+    pub search_direction: BucketSearchDirection,
     /// 趋近速度(远距快速档,面积 `< area_brake * 0.5`)。
     pub approach_speed_far: i32,
     /// 趋近速度(中距档)。
@@ -276,6 +299,7 @@ impl Default for BucketConfig {
             confirm_frames: BUCKET_CONFIRM_CNT,
             lost_frames: BUCKET_LOST_FRAMES,
             search_speed: BUCKET_SEARCH_SPD,
+            search_direction: BucketSearchDirection::default(),
             approach_speed_far: BUCKET_APPROACH_SPD_FAR,
             approach_speed: BUCKET_APPROACH_SPD,
             brake_speed: BUCKET_BRAKE_SPD,
@@ -455,7 +479,7 @@ pub fn load(path: &Path) -> Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{BucketColor, BucketConfig, Config, GrabTurnDirection, get};
+    use super::{BucketColor, BucketConfig, BucketSearchDirection, Config, GrabTurnDirection, get};
 
     /// 缺省字段回退到内置默认,给出的字段生效。
     #[test]
@@ -543,6 +567,35 @@ turn_pulse_speed = 33
         assert_eq!(
             Config::default().grab.grab_turn_direction,
             GrabTurnDirection::Left
+        );
+    }
+
+    /// bucket.search_direction 接受 "left"/"right",缺省回退到 Left；仓库内两份 TOML 均可正常解析。
+    #[test]
+    fn bucket_search_direction_parses_and_defaults() {
+        assert_eq!(
+            Config::default().bucket.search_direction,
+            BucketSearchDirection::Left
+        );
+        let right_cfg: Config =
+            toml::from_str("[bucket]\nsearch_direction = \"right\"\n").unwrap();
+        assert_eq!(
+            right_cfg.bucket.search_direction,
+            BucketSearchDirection::Right
+        );
+        assert!(toml::from_str::<Config>("[bucket]\nsearch_direction = \"clockwise\"\n").is_err());
+
+        let local_cfg: Config =
+            toml::from_str(include_str!("../akars.toml")).expect("akars.toml 解析失败");
+        assert_eq!(
+            local_cfg.bucket.search_direction,
+            BucketSearchDirection::Left
+        );
+        let example_cfg: Config = toml::from_str(include_str!("../akars.example.toml"))
+            .expect("akars.example.toml 解析失败");
+        assert_eq!(
+            example_cfg.bucket.search_direction,
+            BucketSearchDirection::Left
         );
     }
 
