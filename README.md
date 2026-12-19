@@ -154,14 +154,21 @@ restart the program — no rebuild needed.
   `search_speed` spin, the two-stage approach (`approach_speed`, `brake_speed`,
   `area_brake`, `area_deposit`), the proportional steer (`k_turn`, `max_bias`,
   `center_dead_zone`) and the deposit timings (`brake_ms`, `deposit_ms`, `home_ms`,
-  `deposit_backoff_ms`). `deposit_backoff_ms` is a short straight reverse run right
-  after the arm returns home: the car stops practically against the bucket rim, and
-  the very next thing it does is spin in place to search for a ball, which sweeps the
-  chassis into the bucket — backing off first clears it. Unlike the pre-grab back-off
-  (a wall-clock pulse that runs to completion inside one call, because it has to stop
-  the claw at a precise distance) this one only has to get clear of the rim, so it is
-  an ordinary frame-stepped timed phase at `[chassis] backward_speed`: a frame of
-  slop does not matter and the camera loop keeps running. `0` disables it.
+  `deposit_backoff_ms`). `deposit_backoff_ms` is a short straight reverse run taken
+  **as soon as the claw has opened**, before the arm leaves its carry pose. The ball
+  is dropped with the claw right over the bucket mouth; swinging the open arm up to
+  its ready pose, or closing the claw, while the car is still there drags the claw
+  across the rim, and the car then backs away with the claw hooked on the bucket. So
+  the order is: open the claw, reverse straight with the arm held and the claw open,
+  then return the arm to its ready pose and close the claw once the car is clear.
+  Backing off also clears the chassis for the next action, an in-place spin to
+  search for a ball, which would otherwise sweep it into the bucket. Unlike the
+  pre-grab back-off (a wall-clock pulse that runs to completion inside one call,
+  because it has to stop the claw at a precise distance) this one only has to get
+  clear of the rim, so it is an ordinary frame-stepped timed phase at
+  `[chassis] backward_speed`: a frame of slop does not matter and the camera loop
+  keeps running. `0` disables the reverse; the arm then returns to its ready pose
+  while the car is still at the bucket (the old behaviour).
   The hue window, the saturation/value floors and the chroma-plane fast reject behind
   each colour name are **not** in the file: they live in the preset table in
   `src/bucket.rs`, because a hand-tuned H/S/V window is exactly how you
@@ -175,6 +182,21 @@ restart the program — no rebuild needed.
   `akars capture --bucket` reads this file too and prints the colour it is judged by
   (including the mean H of the saturated pixels in view), so you can tell which name
   fits the real bucket.
+- `[bucket] search_direction = "left" | "right"` picks the side the car spins while
+  looking for the bucket (left by default). Which side reaches the bucket first
+  depends on the venue layout, so it is a config value rather than a constant; like
+  every other closed-loop differential it is mirrored by `[chassis] turn_reverse`.
+- `[bucket] approach_speed_scale` (optional) is a PWM full-scale percentage used
+  **only** while approaching the bucket. The three approach speeds are logical
+  values capped at 100, so under e.g. `[motor] speed_scale = 50` the fast tier can
+  never output more than 50% PWM however high it is set. `approach_speed_scale = 60`
+  lifts that ceiling for the approach alone (100 -> 60% PWM) while chasing, turning,
+  searching and backing off keep using `[motor] speed_scale`, so none of their
+  calibration changes. The scale is borrowed for the approach branch only and
+  restored on exit, and the stall kick plus the "minimum PWM that moves the car"
+  floor of `brake_speed` are computed with it. Omit the key (the default) to inherit
+  the motor value. It needs a binary that knows the key: an older build ignores it
+  and maps the logical speeds with the motor scale instead.
 - **A grab only counts if the claw actually closed on the ball.** After the full
   grab sequence — including the lift — `arm.grab()` reads the claw position back
   over the servo bus (ZP10S `#002PRAD!` -> `#002P1500!`) and compares it with the
@@ -188,7 +210,13 @@ restart the program — no rebuild needed.
   the car goes straight back to the chase -> grab loop, so a `chase_bucket = true`
   car can no longer drive off hunting a bucket with an empty claw. Tune the
   empty-close band with `[arm] grab_close_tolerance_deg` (degrees above the close
-  angle still counted as empty) on the logged `claw closed to N deg` line; set
+  angle still counted as empty) on the logged `claw closed to N deg` line; the
+  boundary is `id2_angle_close + grab_close_tolerance_deg`, so it moves with the
+  close angle — when the close angle is tightened to grip harder, widen the
+  tolerance by the same number of degrees to keep the verdict where it was
+  calibrated. (The close angle is the only grip-strength knob here: the servo is a
+  position servo and keeps pushing towards it while the ball blocks the jaws, up to
+  the servo's own torque limit.) Set
   `[arm] grab_verify = false` to skip the read entirely (or when the servo
   firmware does not answer `PRAD`). With no reply the verdict degrades to
   "unknown" and the old keep-going behavior is kept, so a car without position

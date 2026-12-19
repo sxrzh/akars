@@ -59,19 +59,33 @@ pub enum GrabVerdict {
 
 pub struct Arm {
     port: Option<SerialPort>,
+    /// 测试桩用:记录发出去的每条舵机指令,用来断言各动作的先后顺序。
+    #[cfg(test)]
+    commands: Vec<String>,
 }
 
 impl Arm {
     /// 无硬件桩:port=None,所有指令静默丢弃。仅供测试使用。
     #[cfg(test)]
     pub fn mock() -> Self {
-        Self { port: None }
+        Self {
+            port: None,
+            commands: Vec::new(),
+        }
+    }
+
+    /// 测试桩记录到的全部舵机指令(按发出顺序)。
+    #[cfg(test)]
+    pub(crate) fn sent_commands(&self) -> &[String] {
+        &self.commands
     }
 
     pub fn open(device: &str, baudrate: i32) -> io::Result<Self> {
         crate::pinmux::configure_for_device(device);
         Ok(Self {
             port: Some(SerialPort::open(device, baudrate, false)?),
+            #[cfg(test)]
+            commands: Vec::new(),
         })
     }
 
@@ -200,33 +214,33 @@ impl Arm {
             .map(|pulse| pulse_to_angle(pulse, &a))
     }
 
-    /// 读回抬臂关节(舵机1)当前角度(度),用于在倒车脱离桶沿前确认机械臂已真正抬出桶口。
+    /// 读回抬臂关节(舵机1)当前角度(度),用于确认机械臂已回到待抓位。
     pub fn arm_lift_angle_deg(&mut self) -> Option<f32> {
         let a = config::get().arm;
         self.read_pulse(1).map(|pulse| pulse_to_angle(pulse, &a))
     }
 
-    /// 放球后仅抬臂出桶(保持夹爪张开,避免爪子还在桶内时闭合卡住桶沿)。
+    /// 放球后仅让机械臂回待抓位(保持夹爪张开)。
     pub fn lift_arm_only(&mut self) {
         let a = config::get().arm;
         self.set_angle(0, a.servo0_ready, a.grab_move_time_ms);
         self.set_angle(1, a.servo1_ready, a.grab_move_time_ms);
     }
 
-    /// 按指定时长仅抬臂出桶。
+    /// 按指定时长仅让机械臂回待抓位(不动夹爪)。
     pub fn lift_arm_only_timed(&mut self, time_ms: i32) {
         let a = config::get().arm;
         self.set_angle(0, a.servo0_ready, time_ms);
         self.set_angle(1, a.servo1_ready, time_ms);
     }
 
-    /// 仅闭合夹爪(在机械臂已抬出桶口后收拢轮廓,防止后续旋转勾桶沿)。
+    /// 仅闭合夹爪(机械臂回到待抓位后收拢轮廓,防止后续旋转勾桶沿)。
     pub fn close_claw(&mut self) {
         let a = config::get().arm;
         self.set_angle(2, a.id2_angle_close, a.grab_move_time_ms);
     }
 
-    /// 按指定时长闭合夹爪（可在直线倒车脱离桶沿的同时并行闭合，节省原地等待时间）。
+    /// 按指定时长闭合夹爪。放球流程里它在倒车退出桶沿、机械臂回位之后才发出。
     pub fn close_claw_timed(&mut self, time_ms: i32) {
         let a = config::get().arm;
         self.set_angle(2, a.id2_angle_close, time_ms);
@@ -256,6 +270,8 @@ impl Arm {
     }
 
     fn send_command(&mut self, command: &str) {
+        #[cfg(test)]
+        self.commands.push(command.to_string());
         let Some(port) = &mut self.port else {
             return; // mock/test:无硬件,静默丢弃舵机指令
         };
@@ -290,7 +306,7 @@ fn pulse_to_angle(pulse: i32, cfg: &config::ArmConfig) -> f32 {
 }
 
 /// 由读回脉宽判定夹爪是否夹到球。读不到(`None`)时无法判定 → `Unknown`。
-fn claw_verdict_from_pulse(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
+pub(crate) fn claw_verdict_from_pulse(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
     let Some(pulse) = read else {
         return GrabVerdict::Unknown;
     };
@@ -314,7 +330,7 @@ pub(crate) fn format_move_command(servo_id: i32, pulse: i32, time_ms: i32) -> St
     format!("#{id:03}P{pulse:04}T{time_ms:04}!")
 }
 
-fn angle_to_pulse(angle: f32) -> i32 {
+pub(crate) fn angle_to_pulse(angle: f32) -> i32 {
     let a = config::get().arm;
     let span = (a.pulse_max - a.pulse_min) as f32;
     ((a.pulse_min as f32 + (angle / a.angle_max) * span).round() as i32)

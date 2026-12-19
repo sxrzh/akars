@@ -35,12 +35,12 @@ use crate::robot::{
     REFERENCE_FRAME_WIDTH, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS,
     TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::OnceLock;
 
 /// 底盘运动参数:直线锁定、修正脉冲、接近速度分级、搜索/后退等。
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ChassisConfig {
     /// 参考帧宽度,像素类阈值以此为基准按分辨率缩放。
@@ -124,7 +124,7 @@ impl Default for ChassisConfig {
 
 /// 抓取盲转阶段的转向。机械臂/爪子相对相机的偏心方向随装配而变,不同小车需要
 /// 不同的方向,故做成显式的 left/right,而不是跟着底盘接线极性走。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GrabTurnDirection {
     /// 盲转阶段左转(左轮回退、右轮前进)。
@@ -135,7 +135,7 @@ pub enum GrabTurnDirection {
 }
 
 /// 抓取状态机各段的阈值与时长。
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GrabConfig {
     /// “够近可抓”的面积阈值。
@@ -202,7 +202,7 @@ impl Default for GrabConfig {
 
 /// 找桶阶段原地旋转方向。因场地布局不同可能需要优先向左或向右扫桶，
 /// 缺省向左；旧配置文件缺省该字段时自动回退到 Left。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BucketSearchDirection {
     /// 原地向左旋转找桶（左轮后退、右轮前进，经 `[chassis] turn_reverse` 镜像）。
@@ -228,7 +228,7 @@ impl BucketSearchDirection {
 ///
 /// 只提供与网球(H 约 55~70)分得开的颜色:黄色正好压在球身上,选了会把手里那颗球当
 /// 成桶,所以刻意不提供。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BucketColor {
     /// 蓝色(默认)。
@@ -244,7 +244,7 @@ pub enum BucketColor {
 ///
 /// 闭环比追球简单得多(桶是静止大目标),所以这里的值大多沿用参考实现;换颜色、
 /// 换桶尺寸都是改这里,不用重编译。
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BucketConfig {
     /// 抓到球后是否进入“追桶 → 放球”循环;false 退回旧行为(抓完原地松爪再追球)。
@@ -268,6 +268,10 @@ pub struct BucketConfig {
     /// 制动区(面积 ≥ area_brake)的蠕行速度。须高于“下单但车不动”的下限,且不高于
     /// approach_speed;加载时会被钳到合法区间(见 bucket.rs 的 `approach_speeds`)。
     pub brake_speed: i32,
+    /// 追桶趋近专用的 PWM 满量程缩放(百分比)。三档趋近速度都是逻辑值、最大 100,
+    /// 在全局 `[motor] speed_scale` 下远距档的输出就此封顶;单独设一个更大的缩放即可
+    /// 继续提速,而追球/搜索/后退等其它动作仍按全局缩放走。缺省(不写)沿用全局缩放。
+    pub approach_speed_scale: Option<i32>,
     /// 进入制动区的面积比(降到蠕行速度,避免撞桶)。
     pub area_brake: f32,
     /// 够近可放球的面积比。
@@ -280,13 +284,15 @@ pub struct BucketConfig {
     pub center_dead_zone: i32,
     /// 放球前的硬刹时长(ms)。
     pub brake_ms: u64,
-    /// 松爪后等舵机走完的时长(ms)。
+    /// 松爪放球阶段的最长等待(ms);≥550ms 后一旦读到夹爪张开到位就提前结束。
     pub deposit_ms: u64,
-    /// 机械臂归位后、回追球前的等待(ms)。
+    /// 倒车后机械臂回待抓位的最长等待(ms);≥450ms 后一旦读到舵机1到位就提前收工。
     pub home_ms: u64,
-    /// 放完球后的倒退时长(ms):车头几乎贴着桶,不退就原地旋转会蹭到桶壁。
+    /// 放完球后的倒退时长(ms),排在动爪之前:松爪确认后手臂保持持球位、爪子张开
+    /// 直线退出桶沿,退完才让机械臂回待抓位、合爪(贴着桶抬臂/合爪会把爪子挂在桶沿上)。
+    /// 退开后下一个动作是原地旋转找球,不退会蹭到桶壁。
     /// 只求退开、不求停准,所以按帧推进即可(不是抓球那个跑满墙钟的后退脉冲)。
-    /// 0 = 不退。速度沿用 `[chassis] backward_speed`。
+    /// 0 = 不退(机械臂在桶口原地回位)。速度沿用 `[chassis] backward_speed`。
     pub deposit_backoff_ms: u64,
 }
 
@@ -303,6 +309,7 @@ impl Default for BucketConfig {
             approach_speed_far: BUCKET_APPROACH_SPD_FAR,
             approach_speed: BUCKET_APPROACH_SPD,
             brake_speed: BUCKET_BRAKE_SPD,
+            approach_speed_scale: None,
             area_brake: BUCKET_AREA_BRAKE,
             area_deposit: BUCKET_AREA_DEPOSIT,
             k_turn: BUCKET_K_TURN,
@@ -317,12 +324,14 @@ impl Default for BucketConfig {
 }
 
 /// 机械臂舵机姿势、脉标定与抓取动作时序。
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ArmConfig {
     /// 爪子张开角度(舵机2)。
     pub id2_angle_open: f32,
-    /// 爪子闭合角度(舵机2)。
+    /// 爪子闭合角度(舵机2)。球顶住爪口时舵机会一直朝这个角度压,所以它也决定夹持力:
+    /// 收得越紧夹得越用力,上限是舵机自身的扭矩。收紧它时同步放宽
+    /// `grab_close_tolerance_deg`,让“空合/夹住”的分界线留在原处。
     pub id2_angle_close: f32,
     /// 舵机全量程角度,用于角度→脉宽映射。
     pub angle_max: f32,
@@ -345,6 +354,7 @@ pub struct ArmConfig {
     /// 抓取完成后是否读回夹爪闭合角度,据此判断有没有真的夹到球。
     pub grab_verify: bool,
     /// 空合判定容差(度):读回角度在闭合角以上此值以内仍算"空合"。
+    /// 分界线是“闭合角 + 此值”,会跟着闭合角走 —— 收紧闭合角时要把这里放大同样的度数。
     pub grab_close_tolerance_deg: f32,
     /// 每条 set_angle 指令的运动时长(time_ms)。
     pub grab_move_time_ms: i32,
@@ -387,7 +397,7 @@ impl Default for ArmConfig {
 }
 
 /// 电机映射参数(`MotorConfig` 的可外置子集,`device` 仍走命令行)。
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct MotorFileConfig {
     /// PWM 满量程缩放(百分比)。
@@ -414,7 +424,7 @@ impl Default for MotorFileConfig {
 
 /// 顶层配置:TOML 的五个 section。整份及每个 section 都允许缺省,缺省即回退到
 /// 内置默认值。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub chassis: ChassisConfig,
@@ -594,13 +604,38 @@ turn_pulse_speed = 33
         // 起步/中距逐级减速到近距慢档，且近距阈值留足提前量防止冲过球。
         assert!(local_cfg.chassis.chase_speed_far > local_cfg.chassis.chase_speed_mid);
         assert!(local_cfg.chassis.chase_speed_mid > local_cfg.chassis.chase_speed_near);
+        // 远距档的修正差速是 `forward ± turn_pulse_speed_diff`,而逻辑速度封顶 100:
+        // 远距档再高就会把外轮削平,差速被吃掉一截,边跑边修的转向力跟着变弱。
+        assert!(
+            local_cfg.chassis.chase_speed_far + local_cfg.chassis.turn_pulse_speed_diff <= 100,
+            "chase_speed_far 超过 100 - turn_pulse_speed_diff,远距修正差速的外轮会被削平"
+        );
         assert!(local_cfg.chassis.chase_far_area < local_cfg.chassis.chase_mid_area);
         assert!(local_cfg.chassis.chase_mid_area < local_cfg.chassis.turn_inplace_area);
         assert!(local_cfg.chassis.turn_inplace_area < local_cfg.grab.grab_area);
-        // 追桶速度远→中→近逐级递减，且近桶慢速保留足够安全余量防止冲过。
-        assert!(local_cfg.bucket.approach_speed_far > local_cfg.bucket.approach_speed);
-        assert!(local_cfg.bucket.approach_speed > local_cfg.bucket.brake_speed);
-        assert!(local_cfg.bucket.brake_speed >= 40);
+        // 追桶速度远→中→近逐级递减;按追桶专用缩放换算成实效 PWM 后仍然递减,
+        // 且近桶制动档高于 26% 静摩擦下限(低于它车"下单但不动")。
+        let scale = local_cfg
+            .bucket
+            .approach_speed_scale
+            .unwrap_or(local_cfg.motor.speed_scale);
+        let motor = crate::motor::Motor::mock_with_scale(scale, local_cfg.motor.min_speed);
+        let (far, mid, brake) = (
+            local_cfg.bucket.approach_speed_far,
+            local_cfg.bucket.approach_speed,
+            local_cfg.bucket.brake_speed,
+        );
+        assert!(far > mid && mid > brake);
+        let (far_pwm, mid_pwm, brake_pwm) = (
+            motor.effective_pwm(far),
+            motor.effective_pwm(mid),
+            motor.effective_pwm(brake),
+        );
+        assert!(far_pwm > mid_pwm && mid_pwm > brake_pwm);
+        assert!(
+            brake_pwm >= 26,
+            "制动档实效 PWM={brake_pwm}%,低于静摩擦下限"
+        );
         assert!(local_cfg.bucket.area_brake < local_cfg.bucket.area_deposit);
         let example_cfg: Config = toml::from_str(include_str!("../akars.example.toml"))
             .expect("akars.example.toml 解析失败");
@@ -608,6 +643,86 @@ turn_pulse_speed = 33
             example_cfg.bucket.search_direction,
             BucketSearchDirection::Left
         );
+    }
+
+    /// `[bucket] approach_speed_scale` 是可选项:缺省沿用 `[motor] speed_scale`,
+    /// 写了正数则只对追桶趋近生效。
+    #[test]
+    fn bucket_approach_speed_scale_parses_and_defaults() {
+        assert_eq!(Config::default().bucket.approach_speed_scale, None);
+        let cfg: Config = toml::from_str("[bucket]\napproach_speed_scale = 60\n").unwrap();
+        assert_eq!(cfg.bucket.approach_speed_scale, Some(60));
+        // 示例文件只注释说明、不启用这一项:照抄示例的车行为与旧版本一致。
+        let example: Config = toml::from_str(include_str!("../akars.example.toml"))
+            .expect("akars.example.toml 解析失败");
+        assert_eq!(example.bucket.approach_speed_scale, None);
+    }
+
+    /// 放错 section 的键会被 serde 静默忽略,写了也不生效。这份文件里就出过:
+    /// `grab_verify` / `grab_close_tolerance_deg` 是 `[arm]` 的参数,却写在 `[grab]` 下面。
+    /// 这里把每个 section 的键和 `Config` 的字段对一遍:本 section 不认识、却认识于别的
+    /// section 的键,就是放错了。两边都不认识的键(别的版本的参数,如 `lift_area`)不在此列。
+    #[test]
+    fn toml_files_have_no_key_in_the_wrong_section() {
+        fn check(text: &str, name: &str) {
+            let file: toml::Table =
+                toml::from_str(text).unwrap_or_else(|err| panic!("{name} 解析失败: {err}"));
+            let schema = toml::Value::try_from(Config::default()).expect("Config 应能序列化");
+            let schema = schema.as_table().expect("Config 应序列化成 table");
+            let known: Vec<&str> = schema
+                .values()
+                .filter_map(toml::Value::as_table)
+                .flat_map(|table| table.keys())
+                .map(String::as_str)
+                .collect();
+            for (section, value) in &file {
+                let (Some(keys), Some(fields)) = (
+                    value.as_table(),
+                    schema.get(section).and_then(toml::Value::as_table),
+                ) else {
+                    continue;
+                };
+                for key in keys.keys() {
+                    assert!(
+                        fields.contains_key(key) || !known.contains(&key.as_str()),
+                        "{name}: `[{section}] {key}` 不属于这一段(它是别的 section 的参数),写在这里不会生效"
+                    );
+                }
+            }
+        }
+        check(include_str!("../akars.toml"), "akars.toml");
+        check(include_str!("../akars.example.toml"), "akars.example.toml");
+    }
+
+    /// 收紧闭合角(增大夹持力)不能挪动“空合/夹住”的分界线:这台车验证过的分界线是
+    /// 闭合角 40° + 容差 15° = 55°。现在的闭合角是 35°,容差相应放到 20°,分界线不变 ——
+    /// 空爪闭到闭合角、球顶在 65~110° 的判定都与收紧前一致。
+    #[test]
+    fn local_toml_keeps_the_empty_claw_boundary_at_55_deg() {
+        use crate::arm::{angle_to_pulse, claw_verdict_from_pulse, GrabVerdict};
+
+        let arm = toml::from_str::<Config>(include_str!("../akars.toml"))
+            .expect("akars.toml 解析失败")
+            .arm;
+        let verdict_at = |angle: f32| claw_verdict_from_pulse(Some(angle_to_pulse(angle)), &arm);
+        for angle in [arm.id2_angle_close, 50.0, 55.0] {
+            assert_eq!(
+                verdict_at(angle),
+                GrabVerdict::Missed {
+                    pulse: angle_to_pulse(angle)
+                },
+                "{angle}° 不高于分界线,应判空合"
+            );
+        }
+        for angle in [56.0, 65.0, 110.0] {
+            assert_eq!(
+                verdict_at(angle),
+                GrabVerdict::Held {
+                    pulse: angle_to_pulse(angle)
+                },
+                "{angle}° 高于分界线,应判夹住"
+            );
+        }
     }
 
     /// 启动爪子开合参数:缺省关闭(0),TOML 覆盖可按需启用并调次数与等待时长。

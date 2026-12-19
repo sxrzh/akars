@@ -1,5 +1,6 @@
 use crate::serial::SerialPort;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::thread;
 use std::time::Duration;
 
@@ -102,6 +103,26 @@ impl Motor {
             }
         }
         100
+    }
+
+    /// 当前 PWM 满量程缩放(即 `[motor] speed_scale`)。
+    pub fn speed_scale(&self) -> i32 {
+        self.speed_scale
+    }
+
+    /// 以 `scale` 作为**临时** PWM 满量程缩放借用电机,守卫离开作用域时自动恢复。
+    ///
+    /// 给某一段流程(如追桶趋近)单独放开输出上限用:逻辑速度最大只能到 100,在全局
+    /// `speed_scale` 下输出就此封顶。借出期间 `drive` / `effective_pwm` /
+    /// `breakaway_speed` 全部按临时缩放计算,所以脱困助推那类"按 PWM 目标反推速度"的
+    /// 逻辑仍然成立;追球/搜索/后退等其它动作的标定值不受影响。
+    pub(crate) fn scaled(&mut self, scale: i32) -> ScaledMotor<'_> {
+        let saved_scale = self.speed_scale;
+        self.speed_scale = scale.clamp(1, 100);
+        ScaledMotor {
+            motor: self,
+            saved_scale,
+        }
     }
 
     /// 无硬件桩:port=None 时所有 send_frame 自然变 no-op(已有 Option 设计)。
@@ -266,6 +287,32 @@ impl Motor {
 impl Drop for Motor {
     fn drop(&mut self) {
         self.send_frame(CMD_RESET, &[]);
+    }
+}
+
+/// [`Motor::scaled`] 返回的借用守卫:像 `&mut Motor` 一样使用,`Drop` 时恢复原缩放。
+pub(crate) struct ScaledMotor<'a> {
+    motor: &'a mut Motor,
+    saved_scale: i32,
+}
+
+impl Deref for ScaledMotor<'_> {
+    type Target = Motor;
+
+    fn deref(&self) -> &Motor {
+        self.motor
+    }
+}
+
+impl DerefMut for ScaledMotor<'_> {
+    fn deref_mut(&mut self) -> &mut Motor {
+        self.motor
+    }
+}
+
+impl Drop for ScaledMotor<'_> {
+    fn drop(&mut self) {
+        self.motor.speed_scale = self.saved_scale;
     }
 }
 

@@ -93,6 +93,7 @@ confirm_frames = 3             # 连续看到桶多少帧才确认(防抖)
 lost_frames = 10               # 趋近中连续丢多少帧 → 退回搜索
 search_speed = 24              # 找不到桶时原地旋转速度(不能低于推得动整车的下限)
 search_direction = "left"      # 找桶原地旋转方向:left 左转(默认) / right 右转
+# approach_speed_scale = 60    # (可选)只在追桶趋近时使用的 PWM 满量程缩放(%);不写则沿用 [motor] speed_scale
 approach_speed_far = 75        # 趋近速度(远距快速档,面积 < area_brake×0.5;转向 bias 按比例同步放大)
 approach_speed = 50            # 趋近速度(中距档)
 brake_speed = 42               # 制动区(面积 ≥ area_brake)的蠕行速度(需高于底盘静摩擦下限,代码层亦会兜底抬高至 ≥26% PWM)
@@ -103,8 +104,8 @@ max_bias = 14                  # 转向 bias 上限(单轮加减的最大幅值)
 center_dead_zone = 15          # 中心死区(全分辨率像素),桶大目标不需要亚像素级对准
 brake_ms = 200                 # 放球前硬刹时长(低速靠桶后短刹停稳即可,避免桶前空等)
 deposit_ms = 950               # 松爪放球最长等待(≥550ms 真实墙钟后轮询 #002PRAD!,张开到 ≥open-15° 即刻提前抬臂)
-home_ms = 900                  # 抬臂出桶最长等待(≥450ms 真实墙钟后轮询 #001PRAD!,抬到位即刻合爪并倒车)
-deposit_backoff_ms = 300       # 放完球先倒这一小段再回追球(合爪与直线倒车并行执行);0 = 不退
+home_ms = 900                  # 倒车后机械臂回待抓位的最长等待(≥450ms 真实墙钟后轮询 #001PRAD!,到位即刻合爪收工)
+deposit_backoff_ms = 300       # 松爪放球后先保持持球位、张爪直线倒这一段退出桶沿,退完再抬臂归位、合爪;0 = 不退(臂在桶口原地回位)
 
 # ── 电机映射:PWM 缩放与死区下限(ppr/pwm_freq 随 CMD_CONFIG 下发) ──
 [motor]
