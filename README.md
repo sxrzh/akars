@@ -80,7 +80,8 @@ Run on device:
 Useful options:
 
 - `--frames N`: stop after N frames for smoke tests.
-- `--conf X`: confidence threshold, default `0.5`.
+- `--conf X`: confidence threshold, default `0.5`. `[detect] conf_threshold` in the
+  config file, when set, takes precedence (see "Lost-ball search" below).
 - `--iou X`: NMS IOU threshold, default `0.5`.
 - `--classes N`: class count, default `1`.
 - `--config PATH`: motion-parameter config, default `/root/akars.toml`.
@@ -108,8 +109,9 @@ restart the program — no rebuild needed.
   defaults are not repeated in the example file, so the numbers written there are
   purely the tuned ones. A missing or unparseable file only prints a warning and
   runs entirely on defaults.
-- Inference thresholds (`--conf` / `--iou` / `--classes`) and device paths stay
-  on the command line; only the motion parameters above are externalized.
+- `--iou` / `--classes` and the device paths stay on the command line; the motion
+  parameters above and the detection threshold (`[detect] conf_threshold`) are
+  externalized.
 - `[chassis] turn_reverse = true` mirrors the left/right steering polarity for every
   closed-loop differential on the chassis — the chase correction, the lost-ball
   search turn, the bucket-approach proportional steer and the bucket search spin. It is
@@ -117,6 +119,30 @@ restart the program — no rebuild needed.
   "left" command physically turns right). Chasing is normally closed-loop (it
   corrects toward the ball) but still inherits the mirror so all paths stay
   consistent. Use `false` for a normally wired car instead of rebuilding.
+- **Lost-ball search: continuous spin, slow second lap, lower threshold.** After
+  `lost_grace_frames` missed frames the car spins in place toward the side the ball
+  was last seen — a drive command every frame, never a brake, so the rotation never
+  stutters. A ball at ~2m is only ~14x20 px and its confidence sits right at the 0.5
+  threshold, so it is easily missed while spinning. Three settings recover it:
+  - `[detect] conf_threshold` (e.g. `0.3`) lowers the detection threshold. It is the
+    only gate in the detection path — there is no size/radius filter. Below 0.5 a
+    candidate has to be seen in two frames out of three before it is accepted, so a
+    single noisy frame cannot stop the search.
+  - After one full revolution without a ball the search turns slowly about the inner
+    wheel: the inner wheel stops and the outer wheel keeps the first-lap speed
+    (`[chassis] search_slow_speed`, default = `idle_speed`). The turn rate roughly
+    halves while the driven wheel's load stays what it was, instead of pushing the PWM
+    below the chassis' static-friction floor (which would make it stutter). The lap is
+    recognised by aligning each frame's horizontal luma profile with the profiles
+    recorded during the lap (two consecutive frames must match); `[chassis]
+    search_lap_max_ms` is the fallback when the view has no features. If the slow turn
+    stalls — a break-away kick fires although the first lap needed none — the search
+    reverts to the normal in-place spin.
+  - Watch the `[search]` log lines: `full turn done ... -> slow turn about the inner
+    wheel` (lap recognised, with the measured lap time), `no full turn recognised within
+    ...` (fallback timer), `slow turn stalled ... -> back to spinning in place`.
+  False positives after lowering the threshold (the car runs off after nothing) mean
+  `conf_threshold` is too low; raise it again.
 - `[grab] grab_turn_direction = "left" | "right"` sets the open-loop pre-grab turn
   side on its own, independent of `turn_reverse`. Because the claw sits off-center
   from the camera and that offset side varies with how the arm is mounted, different

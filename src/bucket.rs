@@ -210,6 +210,101 @@ impl LumaSnapshot {
     }
 }
 
+/// 横向亮度轮廓的格数：640 宽的画面每 16 像素一格。
+pub(crate) const PROFILE_BINS: usize = 40;
+/// 认“转回了之前的朝向”时，两条轮廓相对平移的搜索范围（格，640 宽下 ±96 像素）。
+/// 车常速旋转一帧横移几十像素，转回同一朝向时不会正好停在同一格上。
+pub(crate) const PROFILE_MAX_LAG_BINS: i32 = 6;
+
+/// 一帧画面的横向亮度轮廓：每格取全高度的平均亮度。车原地转时整幅画面横向平移，所以两条
+/// 轮廓平移后重合（见 [`ColumnProfile::alignment`]）就是同一个朝向 —— 搜索时用它认出
+/// “转完了一圈”。比 [`LumaSnapshot`] 细得多（40 列对 8 列），不同的朝向不容易撞车。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColumnProfile {
+    bins: [u8; PROFILE_BINS],
+}
+
+impl Default for ColumnProfile {
+    fn default() -> Self {
+        Self {
+            bins: [0; PROFILE_BINS],
+        }
+    }
+}
+
+impl ColumnProfile {
+    pub(crate) fn capture(pixels: &[u8], width: i32, height: i32) -> Option<Self> {
+        let w = usize::try_from(width.max(1)).ok()?;
+        let h = usize::try_from(height.max(1)).ok()?;
+        let bin_px = w / PROFILE_BINS;
+        let y_len = w.checked_mul(h)?;
+        // 画面太窄时每格不足 1 像素，不取。
+        if bin_px == 0 || pixels.len() < y_len {
+            return None;
+        }
+        let mut sums = [0u32; PROFILE_BINS];
+        for row in pixels[..y_len].chunks_exact(w) {
+            for (sum, chunk) in sums.iter_mut().zip(row.chunks_exact(bin_px)) {
+                *sum += chunk.iter().map(|&p| u32::from(p)).sum::<u32>();
+            }
+        }
+        let per_bin = (bin_px * h) as u32;
+        let mut bins = [0u8; PROFILE_BINS];
+        for (out, sum) in bins.iter_mut().zip(sums) {
+            *out = (sum / per_bin) as u8;
+        }
+        Some(Self { bins })
+    }
+
+    /// 两条轮廓相对平移 ±[`PROFILE_MAX_LAG_BINS`] 格之内的最高归一化互相关：1 = 平移后完全
+    /// 重合（同一个朝向），0 = 毫无关系。对整体明暗变化（自动曝光）不敏感；任一条几乎是平的
+    /// （白墙、空地）时恒为 0，对齐与否没有意义。
+    pub(crate) fn alignment(&self, other: &Self) -> f32 {
+        (-PROFILE_MAX_LAG_BINS..=PROFILE_MAX_LAG_BINS)
+            .map(|lag| self.ncc_at(other, lag))
+            .fold(0.0, f32::max)
+    }
+
+    /// 轮廓的起伏（标准差，亮度级）。
+    pub(crate) fn spread(&self) -> f32 {
+        let sum: u32 = self.bins.iter().map(|&b| u32::from(b)).sum();
+        let sum_sq: u32 = self.bins.iter().map(|&b| u32::from(b) * u32::from(b)).sum();
+        let n = PROFILE_BINS as f32;
+        (sum_sq as f32 / n - (sum as f32 / n).powi(2))
+            .max(0.0)
+            .sqrt()
+    }
+
+    /// 只比重叠段。`lag` 是 `self` 比 `other` 向右多看到的格数。各和都先用整数累加：
+    /// n·Σxy 与 (Σx)² 最大不过 (40 × 255)² ≈ 1e8，远在 u64 之内。
+    fn ncc_at(&self, other: &Self, lag: i32) -> f32 {
+        let (a, b) = if lag >= 0 {
+            let l = lag as usize;
+            (&self.bins[l..], &other.bins[..PROFILE_BINS - l])
+        } else {
+            let l = (-lag) as usize;
+            (&self.bins[..PROFILE_BINS - l], &other.bins[l..])
+        };
+        let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        for (&x, &y) in a.iter().zip(b) {
+            let (x, y) = (u64::from(x), u64::from(y));
+            sa += x;
+            sb += y;
+            saa += x * x;
+            sbb += y * y;
+            sab += x * y;
+        }
+        let n = a.len() as u64;
+        let cov = (n * sab) as f32 - (sa * sb) as f32;
+        let var_a = (n * saa) as f32 - (sa * sa) as f32;
+        let var_b = (n * sbb) as f32 - (sb * sb) as f32;
+        if var_a <= 0.0 || var_b <= 0.0 {
+            return 0.0;
+        }
+        (cov / (var_a * var_b).sqrt()).clamp(-1.0, 1.0)
+    }
+}
+
 /// 基于画面亮度静止检测的通用静摩擦脱困监测（保持 `Copy`，追球搜索与追桶共用）。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MotionStallKick {
@@ -2595,6 +2690,79 @@ mod tests {
         let f3 = vec![140u8; y_len * 2];
         let s3 = LumaSnapshot::capture(&f3, w as i32, h as i32).unwrap();
         assert!(s1.mean_abs_diff(&s3) >= STALL_LUMA_DIFF_THRESH);
+    }
+
+    /// 横向亮度轮廓(搜索时用它认"转完了一圈"):画面平移几十像素后仍对得上,整体变亮不算数,
+    /// 无关画面与平坦画面对不上。
+    #[test]
+    fn column_profile_aligns_under_pan_and_ignores_global_brightness() {
+        // 640×16 的竖条纹,宽窄亮暗各不相同(不是周期图案)。`shifted` 是画面向右平移 s 像素。
+        let (w, h) = (640usize, 16usize);
+        let widths = [37, 91, 12, 140, 58, 210, 5, 77, 10];
+        let levels = [200u8, 40, 120, 250, 60, 150, 90, 30, 180];
+        let shifted = |s: usize, gain: u8| -> Vec<u8> {
+            let mut f = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let (mut start, mut idx) = (0, 0);
+                    while start + widths[idx] <= (x + s) % w {
+                        start += widths[idx];
+                        idx += 1;
+                    }
+                    f[y * w + x] = levels[idx].saturating_add(gain);
+                }
+            }
+            f
+        };
+        let base = ColumnProfile::capture(&shifted(0, 0), w as i32, h as i32).unwrap();
+        assert!(
+            base.spread() > 50.0,
+            "条纹画面起伏应很大,实得 {}",
+            base.spread()
+        );
+        assert!(base.alignment(&base) > 0.999, "同一画面完全重合");
+        assert!(
+            base.alignment(&ColumnProfile::capture(&shifted(20, 0), w as i32, h as i32).unwrap())
+                > 0.9,
+            "平移 20 像素(不到一格半)仍对得上"
+        );
+        assert!(
+            ColumnProfile::capture(&shifted(0, 40), w as i32, h as i32)
+                .unwrap()
+                .alignment(&ColumnProfile::capture(&shifted(90, 0), w as i32, h as i32).unwrap())
+                > 0.9,
+            "整体亮 40 级(自动曝光)且平移 90 像素仍对得上"
+        );
+        assert!(
+            ColumnProfile::capture(&shifted(160, 0), w as i32, h as i32)
+                .unwrap()
+                .alignment(&ColumnProfile::capture(&shifted(0, 0), w as i32, h as i32).unwrap())
+                < 0.5,
+            "平移 160 像素超出搜索范围:剩下的重叠段对不上"
+        );
+        assert_eq!(
+            base.alignment(&ColumnProfile::default()),
+            0.0,
+            "平坦画面对齐没有意义"
+        );
+
+        // 每格是全高度的平均:上下两半明暗互补的两条画面,轮廓应是它们的平均值。
+        let mut halves = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                halves[y * w + x] = if y < h / 2 { 40 } else { 200 };
+            }
+        }
+        let flat = ColumnProfile::capture(&halves, w as i32, h as i32).unwrap();
+        assert_eq!(flat.spread(), 0.0);
+        assert!(
+            ColumnProfile::capture(&halves[..w * (h - 1)], w as i32, h as i32).is_none(),
+            "像素不够时不取"
+        );
+        assert!(
+            ColumnProfile::capture(&halves, 39, h as i32).is_none(),
+            "画面太窄(每格不足 1 像素)时不取"
+        );
     }
 
     #[test]

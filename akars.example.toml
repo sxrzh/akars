@@ -26,7 +26,9 @@ chase_mid_area = 0.13         # 中/近分级面积阈值(提前减至近距慢�
 chase_speed_far = 52          # 远处接近速度
 chase_speed_mid = 44          # 中处接近速度
 chase_speed_near = 40         # 近处接近速度(不低于底盘静摩擦下限)
-idle_speed = 42               # 丢球后原地慢转搜索速度
+idle_speed = 42               # 丢球后原地慢转搜索速度(搜索第一圈:两轮对转)
+search_slow_speed = 42        # 搜索转完一圈还没找到球:下一圈起改为绕内侧轮转(内侧轮停住、只转外侧轮),这是外侧轮的速度;整体转速约为第一圈的一半
+search_lap_max_ms = 6000      # 兜底:搜了这么久还认不出"转完了一圈"(对着白墙/空地),也按一圈算并放慢
 backward_speed = 46           # 太近时的后退速度
 turn_reverse = false           # 全局转向极性:轮子通道与物理左右反接时置 true,同时纠正追球/搜索/追桶(正常接线用 false;抓取盲转方向看 grab_turn_direction)
 crawl_speed = 46               # 追球被静摩擦卡住时的温和助推下限(0 = 禁用)
@@ -113,3 +115,8 @@ speed_scale = 65      # PWM 满量程缩放(百分比)
 min_speed = 20        # 死区映射的速度下限
 ppr = 4680            # 编码器每转脉冲数
 pwm_freq = 20000      # PWM 频率
+
+# ── 网球识别门槛 ──
+[detect]
+# conf_threshold = 0.3       # 置信度高于它的检测才算球;不写则沿用命令行 --conf(缺省 0.5)。识别路径里只有
+                             # 这一道门槛(没有大小/半径阈值)。调低后置信度不到 0.5 的候选要连续两帧看到才采纳。

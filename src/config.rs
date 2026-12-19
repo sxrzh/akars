@@ -32,8 +32,8 @@ use crate::robot::{
     GRAB_HOME_MS, GRAB_HYSTERESIS_FRAC, GRAB_RELEASE_MS, GRAB_TURN_COUNT, GRAB_TURN_GAP_MS,
     GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES,
     MARGIN_PROXIMITY_GAIN, PRE_GRAB_CLAW_CYCLES, PRE_GRAB_CLAW_HOLD_MS, PROXIMITY_DAMP_MIN,
-    REFERENCE_FRAME_WIDTH, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS,
-    TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
+    REFERENCE_FRAME_WIDTH, SEARCH_LAP_MAX_MS, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS,
+    TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -91,6 +91,15 @@ pub struct ChassisConfig {
     pub turn_reverse: bool,
     /// 近距居中直行被静摩擦卡住时的温和助推速度(0 表示禁用助推)。
     pub crawl_speed: i32,
+    /// 丢球搜索转完一圈还没找到球时,慢速圈里外侧轮的速度:内侧轮停住,车绕内侧轮转。
+    ///
+    /// 搜索是连续旋转、不停顿;远处的小球常速下带运动模糊识别不到,所以转完一圈放慢再扫。
+    /// 放慢靠的是绕内侧轮转(整体转速约为两轮对转的一半),不是压低 PWM —— 那会掉进静摩擦死区。
+    /// 缺省等于 `idle_speed`:外侧轮照第一圈的速度转。实际值夹在 1 到 `idle_speed` 之间。
+    /// 绕内侧轮转要是转不动(触发了脱困助推而第一圈没有),自动改回两轮对转。
+    pub search_slow_speed: i32,
+    /// 搜索兜底:搜了这么久还没认出"转完一圈"(对着白墙、空地,画面没特征),也按一圈算并放慢。
+    pub search_lap_max_ms: u64,
 }
 
 impl Default for ChassisConfig {
@@ -118,6 +127,8 @@ impl Default for ChassisConfig {
             backward_speed: BACKWARD_SPEED,
             turn_reverse: false,
             crawl_speed: CRAWL_SPEED,
+            search_slow_speed: IDLE_SPEED,
+            search_lap_max_ms: SEARCH_LAP_MAX_MS,
         }
     }
 }
@@ -422,7 +433,28 @@ impl Default for MotorFileConfig {
     }
 }
 
-/// 顶层配置:TOML 的五个 section。整份及每个 section 都允许缺省,缺省即回退到
+/// 网球识别的采纳门槛。
+///
+/// 识别路径里只有这一道门槛(没有大小/半径阈值)。约 2m 的球在画面里只有十几个像素,
+/// 模型给的置信度贴着缺省的 0.5,位置稍变或带点运动模糊就掉到门槛之下;调低它能把这类球
+/// 捞回来,代价是误检变多。调低后置信度不足 0.5 的候选要连续两帧看到才采纳(见 `robot.rs`
+/// 的 `CONFIDENT_SCORE`)。
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DetectConfig {
+    /// 置信度高于它的检测才算球。不写则沿用命令行 `--conf`(缺省 0.5)。
+    pub conf_threshold: Option<f32>,
+}
+
+impl Default for DetectConfig {
+    fn default() -> Self {
+        Self {
+            conf_threshold: None,
+        }
+    }
+}
+
+/// 顶层配置:TOML 的六个 section。整份及每个 section 都允许缺省,缺省即回退到
 /// 内置默认值。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -432,6 +464,7 @@ pub struct Config {
     pub arm: ArmConfig,
     pub bucket: BucketConfig,
     pub motor: MotorFileConfig,
+    pub detect: DetectConfig,
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -490,6 +523,7 @@ pub fn load(path: &Path) -> Config {
 #[cfg(test)]
 mod tests {
     use super::{BucketColor, BucketConfig, BucketSearchDirection, Config, GrabTurnDirection, get};
+    use crate::robot::{CONFIDENT_SCORE, SEARCH_LAP_MAX_MS};
 
     /// 缺省字段回退到内置默认,给出的字段生效。
     #[test]
@@ -656,6 +690,51 @@ turn_pulse_speed = 33
         let example: Config = toml::from_str(include_str!("../akars.example.toml"))
             .expect("akars.example.toml 解析失败");
         assert_eq!(example.bucket.approach_speed_scale, None);
+    }
+
+    /// `[detect] conf_threshold` 缺省沿用命令行 `--conf`;慢速圈外侧轮的速度缺省等于第一圈速度。
+    /// 本车的 `akars.toml` 调低了识别门槛(2m 的球置信度贴着 0.5)。
+    #[test]
+    fn detect_threshold_and_search_slowdown_parse_and_default() {
+        let defaults = Config::default();
+        assert_eq!(
+            defaults.detect.conf_threshold, None,
+            "不写则沿用命令行 --conf"
+        );
+        assert_eq!(
+            defaults.chassis.search_slow_speed, defaults.chassis.idle_speed,
+            "缺省外侧轮照第一圈速度转"
+        );
+        assert_eq!(defaults.chassis.search_lap_max_ms, SEARCH_LAP_MAX_MS);
+
+        let cfg: Config = toml::from_str(
+            "[detect]\nconf_threshold = 0.3\n[chassis]\nsearch_slow_speed = 40\nsearch_lap_max_ms = 4000\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.detect.conf_threshold, Some(0.3));
+        assert_eq!(cfg.chassis.search_slow_speed, 40);
+        assert_eq!(cfg.chassis.search_lap_max_ms, 4000);
+
+        let local: Config =
+            toml::from_str(include_str!("../akars.toml")).expect("akars.toml 解析失败");
+        let threshold = local
+            .detect
+            .conf_threshold
+            .expect("本车 akars.toml 应写明识别门槛");
+        assert!(
+            threshold < CONFIDENT_SCORE,
+            "本车应调低识别门槛才能认出 2m 的球,实得 {threshold}"
+        );
+        assert!(
+            (0.0..=1.0).contains(&threshold),
+            "置信度门槛应在 0~1 之间,实得 {threshold}"
+        );
+        let (slow, idle) = (local.chassis.search_slow_speed, local.chassis.idle_speed);
+        assert!(
+            slow > 0 && slow <= idle,
+            "慢速圈外侧轮的速度应不高于第一圈速度,实得 search_slow_speed={slow} idle_speed={idle}"
+        );
+        assert!(local.chassis.search_lap_max_ms > 0, "兜底时长必须为正");
     }
 
     /// 放错 section 的键会被 serde 静默忽略,写了也不生效。这份文件里就出过:

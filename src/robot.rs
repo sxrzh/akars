@@ -1,6 +1,7 @@
 use crate::arm::{Arm, CLAW_SERVO_ID, GrabVerdict};
 use crate::bucket::{
-    self, BREAKAWAY_TARGET_PWM, BucketOutcome, MotionStallKick, STALL_COOLDOWN_MS, STALL_KICK_MS,
+    self, BREAKAWAY_TARGET_PWM, BucketOutcome, ColumnProfile, LumaSnapshot, MotionStallKick,
+    STALL_COOLDOWN_MS, STALL_KICK_MS, STALL_LUMA_DIFF_THRESH,
 };
 use crate::camera::UsbCamera;
 use crate::config;
@@ -80,6 +81,165 @@ enum SteerPhase {
     Correcting { until: Instant, dir: i32 },
     /// 脉冲后静置:只走直线,等转动惯性停稳再评估。
     Settling { until: Instant },
+}
+
+/// `SearchLap::step` 对搜索一帧的结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LapOutcome {
+    /// 还在第一圈里。
+    None,
+    /// 画面转回了之前看过的朝向:转完了一圈。
+    ViewReturned,
+    /// 兜底时长到了也没认出一圈(画面没特征、车没转,或拿不到像素),按一圈算。
+    TimedOut,
+}
+
+/// 丢球搜索的圈数状态:连续旋转不停顿,转完一圈还没找到就放慢下一圈。
+#[derive(Clone, Copy, Debug)]
+struct SearchLap {
+    /// 本次搜索的起手时刻(兜底计时的起点)。
+    started: Option<Instant>,
+    /// 这一圈里每帧的横向亮度轮廓及其距起手的时间,按时间有序,用来认出“转回了之前看过的
+    /// 朝向”。数组而不是 Vec:`RobotState` 必须保持 `Copy`。
+    seen: [(Duration, ColumnProfile); LAP_HISTORY],
+    /// `seen` 里记了几帧。
+    seen_len: usize,
+    /// 上一帧的画面亮度快照:这一帧与它几乎没变 = 车没在转,不能认圈。
+    prev_luma: Option<LumaSnapshot>,
+    /// 是否已经转完过一圈(之后都用慢速)。
+    slow: bool,
+    /// 慢速圈(绕内侧轮转)转不动、已经放弃:之后慢速圈照旧两轮对转。
+    pivot_failed: bool,
+    /// 第一圈(两轮对转)里脱困助推触发过几次。
+    first_lap_kicks: u8,
+    /// 上一帧是否处在脱困助推窗口内(用来数助推的次数)。
+    in_kick: bool,
+}
+
+impl Default for SearchLap {
+    fn default() -> Self {
+        Self {
+            started: None,
+            seen: [(Duration::ZERO, ColumnProfile::default()); LAP_HISTORY],
+            seen_len: 0,
+            prev_luma: None,
+            slow: false,
+            pivot_failed: false,
+            first_lap_kicks: 0,
+            in_kick: false,
+        }
+    }
+}
+
+impl SearchLap {
+    /// 推进搜索的一帧,返回这一帧有没有判定转完第一圈。
+    ///
+    /// 车原地转时画面横向平移:当前画面若与至少 [`SEARCH_LAP_MIN_MS`] 之前的某一帧平移对得上
+    /// (见 [`SearchLap::revisited`]),就是转完了一圈。比的是这一圈里记下的每一帧,而不只是
+    /// 起手那一帧 —— 常速旋转一帧横移几十像素,转回来时不一定正好有一帧落在起手的朝向上。
+    /// 画面始终对不上(白墙、空地)或拿不到像素时,超过 `max_lap` 也按一圈算,免得一直常速转。
+    fn step(
+        &mut self,
+        frame: Option<(&[u8], i32, i32)>,
+        now: Instant,
+        max_lap: Duration,
+    ) -> LapOutcome {
+        let started = *self.started.get_or_insert(now);
+        if self.slow {
+            return LapOutcome::None;
+        }
+        let elapsed = now.saturating_duration_since(started);
+        let mut outcome = LapOutcome::None;
+        if let Some((pixels, w, h)) = frame {
+            let luma = LumaSnapshot::capture(pixels, w, h);
+            let moving = match (self.prev_luma, luma) {
+                (Some(prev), Some(cur)) => prev.mean_abs_diff(&cur) >= STALL_LUMA_DIFF_THRESH,
+                _ => false,
+            };
+            self.prev_luma = luma;
+            if let Some(profile) = ColumnProfile::capture(pixels, w, h) {
+                if moving && self.revisited(&profile, elapsed) {
+                    outcome = LapOutcome::ViewReturned;
+                }
+                // 记满(帧率高于约 21fps)就挤掉最旧的一帧;这时离兜底时长也快到了。
+                if self.seen_len == LAP_HISTORY {
+                    self.seen.copy_within(1..LAP_HISTORY, 0);
+                    self.seen_len -= 1;
+                }
+                self.seen[self.seen_len] = (elapsed, profile);
+                self.seen_len += 1;
+            }
+        }
+        if outcome == LapOutcome::None && elapsed >= max_lap {
+            outcome = LapOutcome::TimedOut;
+        }
+        if outcome != LapOutcome::None {
+            self.slow = true;
+            self.seen_len = 0;
+        }
+        outcome
+    }
+
+    /// 当前画面(`cur`,距起手 `elapsed`)是否与“至少 [`SEARCH_LAP_MIN_MS`] 之前”连续两帧的
+    /// 画面对得上。转速不变时,转回同一朝向的前后两帧会依次对上之前的前后两帧;碰巧相似的
+    /// 孤立画面过不了这一关。
+    fn revisited(&self, cur: &ColumnProfile, elapsed: Duration) -> bool {
+        if cur.spread() < LAP_MIN_SPREAD {
+            return false;
+        }
+        let Some((_, prev)) = self.seen.get(self.seen_len.wrapping_sub(1)) else {
+            return false;
+        };
+        if prev.spread() < LAP_MIN_SPREAD {
+            return false;
+        }
+        let min_lap = Duration::from_millis(SEARCH_LAP_MIN_MS);
+        self.seen[..self.seen_len]
+            .windows(2)
+            // 按时间有序:较旧的那帧不够 `min_lap` 老,后面的更不够。
+            .take_while(|pair| elapsed.saturating_sub(pair[0].0) >= min_lap)
+            .any(|pair| {
+                cur.alignment(&pair[1].1) >= LAP_MATCH_CORR
+                    && prev.alignment(&pair[0].1) >= LAP_MATCH_CORR
+            })
+    }
+
+    /// 确凿看到球之后再次丢球:从常速的第一圈重新扫起。`pivot_failed` 留着 —— 绕内侧轮转
+    /// 要是转不动,下次也不必再试。
+    fn restart(&mut self) {
+        self.started = None;
+        self.seen_len = 0;
+        self.prev_luma = None;
+        self.slow = false;
+        self.first_lap_kicks = 0;
+        self.in_kick = false;
+    }
+
+    /// 慢速圈是否绕内侧轮转(内侧轮停住、只驱动外侧轮)。第一圈、以及绕轮转放弃之后,
+    /// 都是两轮对转的原地转。
+    fn pivots(&self) -> bool {
+        self.slow && !self.pivot_failed
+    }
+
+    /// 搜索的一帧处于脱困助推窗口内(`kicking`)。只在助推开始的那一帧计数;返回 `true`
+    /// 表示这一次助推说明绕内侧轮转转不动、慢速圈就此改回两轮对转(只在那一刻返回一次)。
+    fn note_kick(&mut self, kicking: bool) -> bool {
+        let began = kicking && !self.in_kick;
+        self.in_kick = kicking;
+        if !began {
+            return false;
+        }
+        if !self.slow {
+            self.first_lap_kicks = self.first_lap_kicks.saturating_add(1);
+            return false;
+        }
+        // 两轮对转的第一圈里也助推过:多半是画面没特征或地面涩,不怪绕轮转。
+        if self.first_lap_kicks > 0 || self.pivot_failed {
+            return false;
+        }
+        self.pivot_failed = true;
+        true
+    }
 }
 
 /// “够近且居中”的抓取门控:EMA 压单帧框抖动,滞回防阈值线来回穿越,
@@ -216,6 +376,10 @@ struct RobotState {
     chase_stall: MotionStallKick,
     // 「抓起来 → 追蓝桶 → 放进桶」流程的状态机。
     bucket: bucket::BucketTrack,
+    // 丢球搜索的圈数状态:转完一圈还没找到就放慢下一圈。
+    search_lap: SearchLap,
+    // 距上一次出现低置信度候选过了几帧(0 = 上一帧就有),用来要求"连续看到"。
+    weak_age: u8,
 }
 
 impl Default for RobotState {
@@ -241,6 +405,8 @@ impl Default for RobotState {
             search_stall: MotionStallKick::default(),
             chase_stall: MotionStallKick::default(),
             bucket: bucket::BucketTrack::default(),
+            search_lap: SearchLap::default(),
+            weak_age: NO_RECENT_CANDIDATE,
         }
     }
 }
@@ -408,6 +574,35 @@ const BLIND_TURN_RESEND_MS: u64 = 50;
 // 避免转向时的偶发漏检(运动模糊/擦边)立刻触发盲搜把球搞丢。
 pub(crate) const LOST_GRACE_FRAMES: i32 = 8;
 
+// ── 搜索转完一圈后放慢 ────────────────────────────────────────────────────
+// 搜索是连续旋转、不停顿。约 2m 的球在画面里只有十几个像素,常速旋转下带运动模糊识别不到,
+// 所以转完一圈还没找到就放慢转速再扫。放慢的办法不是压低 PWM:搜索的 27% 只比本车静摩擦下限
+// 26% 高一点,再低就走走停停;而是改成绕内侧轮转 —— 内侧轮停住、外侧轮照原速(见
+// `search_wheels`),转速约减半,而外侧轮的负载与两轮对转时相同。
+/// 起手后这么久之内不判定“转完一圈”:只有至少这么久之前的画面才拿来比,免得把刚转开的
+/// 画面当成转回来。
+const SEARCH_LAP_MIN_MS: u64 = 1500;
+/// 兜底:搜了这么久还没认出转完一圈(白墙、空地,画面没特征),也按一圈算并放慢。
+pub(crate) const SEARCH_LAP_MAX_MS: u64 = 6000;
+/// 当前画面与旧画面平移对齐后的互相关不低于它才算“同一个朝向”。
+const LAP_MATCH_CORR: f32 = 0.85;
+/// 画面横向亮度轮廓的起伏低于它(白墙、空地)时,对齐与否没有意义,不认圈。
+const LAP_MIN_SPREAD: f32 = 2.0;
+/// 搜索第一圈里最多记多少帧的画面轮廓:兜底时长 6s × 约 20fps。
+const LAP_HISTORY: usize = 128;
+
+// ── 低置信度候选 ──────────────────────────────────────────────────────────
+// 识别门槛(`[detect] conf_threshold`)调低是为了捞回远处的小球。调低后会出现置信度不到 0.5
+// 的候选,这种要"连续看到"才认:上一帧或再上一帧也有候选(见 WEAK_CONFIRM_FRAMES)。搜索旋转
+// 时真球会在画面里扫过好多帧,不差这一两帧;而偶发的单帧噪声要是直接采纳,车就会停下来等
+// 8 帧再接着转,搜索变成转一段停一段。
+/// 置信度不低于它的检测直接采纳(也是缺省的识别门槛)。
+pub(crate) const CONFIDENT_SCORE: f32 = 0.5;
+/// 低置信度候选须在之前这么多帧内也出现过一次才采纳。
+pub(crate) const WEAK_CONFIRM_FRAMES: usize = 2;
+/// `weak_age` 的"最近没有候选"取值。
+const NO_RECENT_CANDIDATE: u8 = WEAK_CONFIRM_FRAMES as u8 + 1;
+
 // 没检测到球时原地慢转搜索的速度。转得快=扫过一圈快,但盲转过头会甩过球再转回来,
 // 所以它是"够快能扫到"的档,不是越快越好。
 //
@@ -462,7 +657,10 @@ pub fn run_tennis_hunter(
         motor.standby();
         return;
     }
-    eprintln!("[tpu] model input format: {input_format:?}");
+    eprintln!(
+        "[tpu] model input {model_w}x{model_h} format={input_format:?} (conf threshold: {:.2})",
+        config.inference.confidence_threshold
+    );
     let mut input_buffer = vec![0u8; input_len];
 
     arm.grab_pos();
@@ -654,13 +852,71 @@ pub fn run_tennis_hunter(
     motor.standby();
 }
 
-/// 取 bbox 面积最大的检测当目标球(NMS 后通常只有一个,留多候选容错)。
+/// 取目标球(NMS 后通常只有一个,留多候选容错):置信度不低于 [`CONFIDENT_SCORE`] 的检测里取
+/// bbox 面积最大的,与旧版一致;只有低置信度候选时才在它们里取面积最大的 —— 识别门槛调低后,
+/// 一个又大又弱的误检挤不掉确凿的真球。
 fn best_ball(detections: &[Detection]) -> Option<&Detection> {
-    detections.iter().max_by(|a, b| {
+    biggest_of(detections.iter().filter(|d| d.score >= CONFIDENT_SCORE))
+        .or_else(|| biggest_of(detections.iter()))
+}
+
+/// 候选里 bbox 面积最大的那个。
+fn biggest_of<'a>(cands: impl Iterator<Item = &'a Detection>) -> Option<&'a Detection> {
+    cands.max_by(|a, b| {
         let area_a = a.bbox.w * a.bbox.h;
         let area_b = b.bbox.w * b.bbox.h;
         area_a.total_cmp(&area_b)
     })
+}
+
+/// 低置信度候选的"连续看到"判定,并推进 `weak_age`(距上一个候选过了几帧,0 = 上一帧就有)。
+/// `seen` 表示本帧有候选;本帧有、且之前 `WEAK_CONFIRM_FRAMES` 帧内也有过,才算连续看到。
+fn confirm_weak_candidate(weak_age: &mut u8, seen: bool) -> bool {
+    let confirmed = seen && *weak_age <= WEAK_CONFIRM_FRAMES as u8;
+    *weak_age = if seen {
+        0
+    } else {
+        (*weak_age + 1).min(NO_RECENT_CANDIDATE)
+    };
+    confirmed
+}
+
+/// 慢速圈(绕内侧轮转)里外侧轮的速度:`[chassis] search_slow_speed`,夹在 1 到 `idle_speed`
+/// 之间(第一圈的速度就是上限,“慢速圈”不该比第一圈快)。
+fn slow_turn_speed(chassis: &config::ChassisConfig) -> i32 {
+    chassis
+        .search_slow_speed
+        .clamp(1, chassis.idle_speed.max(1))
+}
+
+/// 搜索这一帧的转动速度和转法(见 [`search_wheels`]):第一圈、以及绕内侧轮转放弃之后,是
+/// 两轮对转的原地转,用 `idle_speed`;慢速圈绕内侧轮转,外侧轮用 `slow_turn_speed`。
+fn search_command(lap: &SearchLap, chassis: &config::ChassisConfig) -> (i32, bool) {
+    if lap.pivots() {
+        (slow_turn_speed(chassis), true)
+    } else {
+        (chassis.idle_speed, false)
+    }
+}
+
+/// 搜索这一帧下发给左右电机通道的速度。`to_right` 是要转的方向(物理);`pivot` 为 true 时
+/// 内侧轮停住、只驱动外侧轮,车绕内侧轮转:外侧轮照原速,转速约为两轮对转的一半,而它
+/// 出的力也与对转时相仿(对转时每个轮子各出一半),不必把 PWM 压到静摩擦死区边上。
+///
+/// 两轮对转时这个结果与原来的“速度 × 极性”一致(交换两轮 = 两个都变号);绕内侧轮转时
+/// 则必须交换而不是变号:要停的是物理上的内侧轮,而 `[chassis] turn_reverse` 是左右通道反接。
+fn search_wheels(speed: i32, to_right: bool, pivot: bool, reversed: bool) -> (i32, i32) {
+    let (left, right) = match (to_right, pivot) {
+        (true, true) => (speed, 0),
+        (true, false) => (speed, -speed),
+        (false, true) => (0, speed),
+        (false, false) => (-speed, speed),
+    };
+    if reversed {
+        (right, left)
+    } else {
+        (left, right)
+    }
 }
 
 /// 球框面积 / 画面面积。尺度无关的距离代理(真实距离 ∝ 1/√area)。
@@ -694,6 +950,15 @@ fn handle_detections(
     arm: &mut Arm,
 ) -> Option<i32> {
     let cfg = config::get();
+
+    // 识别门槛可能被调低(见 CONFIDENT_SCORE):置信度不够的候选要连续看到才采纳。
+    let confident = detections.iter().any(|d| d.score >= CONFIDENT_SCORE);
+    let take_weak = confirm_weak_candidate(&mut robot.weak_age, !detections.is_empty());
+    let detections: &[Detection] = if confident || take_weak {
+        detections
+    } else {
+        &[]
+    };
 
     // 抓取序列进行中:主循环照常取帧/推理/打日志,这里只按时间戳推进各阶段;
     // 只在 BackoffSettle(后退刹停后)跳过前 BACKOFF_DISCARD_FRAMES 帧惯性滞后,
@@ -755,40 +1020,58 @@ fn handle_detections(
         } else {
             // 真丢了:朝球最后出现的一侧转,而不是固定方向盲搜。极性与追球
             // 共用 `[chassis] turn_reverse`,保证通道反接的底盘仍朝正确一侧搜索。
+            // 连续旋转不停顿,一帧都不刹停;转完一圈还没找到就放慢(见 `SearchLap`)。
             // 若低 PWM 落入静摩擦死区(画面连续静止),自动以 34% 实效 PWM 脱困助推。
             robot.gate.reset();
             robot.status = RobotStatus::ChaseTennis;
             robot.chase_stall.reset();
-            let last_offset = robot.ball_cx - image_w / 2;
-            let polarity = if cfg.chassis.turn_reverse { -1 } else { 1 };
-            let base_speed = cfg.chassis.idle_speed;
+            let now = Instant::now();
+            let max_lap = Duration::from_millis(cfg.chassis.search_lap_max_ms);
+            let searched = robot
+                .search_lap
+                .started
+                .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+            match robot.search_lap.step(frame_pixels, now, max_lap) {
+                LapOutcome::ViewReturned => eprintln!(
+                    "[search] full turn done without a ball ({searched:.1}s) -> slow turn about the inner wheel"
+                ),
+                LapOutcome::TimedOut => eprintln!(
+                    "[search] no full turn recognised within {searched:.1}s -> slow turn about the inner wheel anyway"
+                ),
+                LapOutcome::None => {}
+            }
+            // 第一圈:两轮对转的原地转。转完一圈还没找到:改为绕内侧轮转(见 `search_wheels`)。
+            let (base_speed, _) = search_command(&robot.search_lap, &cfg.chassis);
+            let mut speed = base_speed;
             let kick = frame_pixels.and_then(|(px, pw, ph)| {
-                robot.search_stall.step(
-                    px,
-                    pw,
-                    ph,
-                    base_speed,
-                    base_speed,
-                    STALL_FRAMES_TRIGGER,
-                    motor,
-                    Instant::now(),
-                )
+                robot
+                    .search_stall
+                    .step(px, pw, ph, speed, speed, STALL_FRAMES_TRIGGER, motor, now)
             });
-            let s = kick.unwrap_or(base_speed) * polarity;
-            if kick.is_some() {
+            if robot.search_lap.note_kick(kick.is_some()) {
                 eprintln!(
-                    "[search] ball lost: stalled (static friction) -> kick speed={} (pwm={}%)",
-                    kick.unwrap_or(base_speed),
-                    motor.effective_pwm(kick.unwrap_or(base_speed))
+                    "[search] slow turn stalled (static friction) -> back to spinning in place"
                 );
             }
-            if last_offset >= 0 {
-                eprintln!("[detect] ball lost, searching right (last seen right)");
-                motor.drive(s, -s);
-            } else {
-                eprintln!("[detect] ball lost, searching left (last seen left)");
-                motor.drive(-s, s);
+            let pivot = robot.search_lap.pivots();
+            if let Some(kick_speed) = kick {
+                speed = kick_speed;
+                eprintln!(
+                    "[search] ball lost: stalled (static friction) -> kick speed={speed} (pwm={}%)",
+                    motor.effective_pwm(speed)
+                );
             }
+            let last_offset = robot.ball_cx - image_w / 2;
+            let to_right = last_offset >= 0;
+            let side = if to_right { "right" } else { "left" };
+            let tag = match (robot.search_lap.slow, pivot) {
+                (false, _) => "",
+                (true, true) => "; slow turn",
+                (true, false) => "; slow turn failed, in place",
+            };
+            eprintln!("[detect] ball lost, searching {side} (last seen {side}{tag})");
+            let (left, right) = search_wheels(speed, to_right, pivot, cfg.chassis.turn_reverse);
+            motor.drive(left, right);
         }
         return None;
     };
@@ -797,6 +1080,11 @@ fn handle_detections(
     }
     robot.miss_count = 0;
     robot.search_stall.reset();
+    // 确凿看到球(置信度够):搜索圈数清零,下次丢球从常速的第一圈重新扫起。低置信度的候选
+    // 不清 —— 它多半就是那颗难认的远球,再丢球时接着用慢速找。
+    if best.score >= CONFIDENT_SCORE {
+        robot.search_lap.restart();
+    }
 
     let area_ratio = ball_area_ratio(best, image_w, image_h);
     let ball_cx = best.bbox.x as i32;
@@ -1853,16 +2141,18 @@ mod tests {
         BACKOFF_DISCARD_FRAMES, BACKOFF_MIN_GRAB_RATIO, BACKOFF_SETTLE_MAX_MS, BackoffNext,
         CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR, CLIPPED_ENGAGE_RATIO,
         CORRECT_SETTLE_MS, ENGAGED_ALIGN_BOOST_PULSE_MS, ENGAGED_ALIGN_MIN_PULSE_MS,
-        GRAB_ALIGN_ESCALATE_MS, GRAB_ALIGN_TIMEOUT_MS, GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GrabGate,
-        GrabPhase, LANE_BREAK_PX, RobotState, RobotStatus, STALL_COOLDOWN_MS, STALL_FRAMES_TRIGGER,
-        STALL_KICK_MS, SteerPhase, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS,
-        TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF, TurnStep, advance_grab,
-        advance_steer_phase, approach_speed, backoff_next, ball_area_ratio, ball_bottom_clipped,
-        best_ball, blind_turn_plan, blind_turn_sequence, brake_scale, drive_for,
+        GRAB_ALIGN_ESCALATE_MS, GRAB_ALIGN_TIMEOUT_MS, GRAB_AREA, GRAB_BACKOFF_RETRY_MAX,
+        GrabGate, GrabPhase, LANE_BREAK_PX, LapOutcome, NO_RECENT_CANDIDATE, RobotState,
+        RobotStatus, SEARCH_LAP_MAX_MS, SEARCH_LAP_MIN_MS, STALL_COOLDOWN_MS,
+        STALL_FRAMES_TRIGGER, STALL_KICK_MS, SearchLap, SteerPhase, TURN_INPLACE_AREA,
+        TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
+        TURN_PULSE_SPEED_DIFF, TurnStep, advance_grab, advance_steer_phase, approach_speed,
+        backoff_next, ball_area_ratio, ball_bottom_clipped, best_ball, blind_turn_plan,
+        blind_turn_sequence, brake_scale, confirm_weak_candidate, drive_for,
         engaged_align_boosted, finish_grab, grab_turn_wheels, handle_detections,
         proximity_center_margin, pulse_ms, relaxed_grab_margin, scaled_center_margin, scaled_px,
-        should_startup_claw_cycles, start_grab, steer_turn, straight_forward, turn_amplitude,
-        turn_forward_bias, update_stall_kick,
+        search_command, search_wheels, should_startup_claw_cycles, slow_turn_speed, start_grab,
+        steer_turn, straight_forward, turn_amplitude, turn_forward_bias, update_stall_kick,
     };
     use crate::arm::{Arm, GrabVerdict};
     use crate::bucket::MotionStallKick;
@@ -3212,5 +3502,476 @@ mod tests {
             "未居中追球连续静止帧必须触发 chase_stall 脱困助推,实得 {:?}",
             robot.chase_stall
         );
+    }
+
+    // ── 低置信度候选(识别门槛调低后) ────────────────────────────────────────
+
+    /// 2m 远球:框只有 14×20 像素(logs/akars-2026-12-19T23:47:26Z.log)。
+    fn far_ball(score: f32, x: f32) -> Detection {
+        Detection {
+            bbox: Box2d {
+                x,
+                y: 190.0,
+                w: 14.0,
+                h: 20.0,
+            },
+            score,
+            ..Detection::default()
+        }
+    }
+
+    /// 回归:搜索旋转中偶发的单帧低置信度噪声不能让车停下来等 8 帧(否则搜索转一段停一段);
+    /// 两帧内再看到才采纳。
+    #[test]
+    fn weak_candidate_needs_to_be_seen_twice_within_three_frames() {
+        let mut age = NO_RECENT_CANDIDATE;
+        assert!(!confirm_weak_candidate(&mut age, true), "单帧不采纳");
+        assert!(!confirm_weak_candidate(&mut age, false));
+        assert!(!confirm_weak_candidate(&mut age, false));
+        assert!(
+            confirm_weak_candidate(&mut age, true),
+            "前两帧内也见过 → 采纳"
+        );
+        // 中间空三帧就过期,要重新凑两帧。
+        for _ in 0..3 {
+            assert!(!confirm_weak_candidate(&mut age, false));
+        }
+        assert!(
+            !confirm_weak_candidate(&mut age, true),
+            "隔了三帧的单帧不采纳"
+        );
+        assert!(
+            confirm_weak_candidate(&mut age, true),
+            "紧接着再看到 → 采纳"
+        );
+    }
+
+    /// 置信度够的检测照旧优先:一个又大又弱的误检挤不掉确凿的真球。
+    #[test]
+    fn confident_ball_wins_over_a_bigger_weak_candidate() {
+        let confident = far_ball(0.6, 100.0);
+        let weak_big = Detection {
+            bbox: Box2d {
+                x: 400.0,
+                y: 100.0,
+                w: 200.0,
+                h: 200.0,
+            },
+            score: 0.4,
+            ..Detection::default()
+        };
+        let both = [confident, weak_big];
+        assert_eq!(best_ball(&both).unwrap().bbox.x, 100.0);
+        assert_eq!(best_ball(&[weak_big]).unwrap().bbox.x, 400.0);
+    }
+
+    #[test]
+    fn weak_ball_needs_two_frames_before_the_search_is_interrupted() {
+        let mut robot = RobotState::default();
+        let (mut motor, mut arm) = (Motor::mock_with_scale(100, 0), Arm::mock());
+        let grace = config::Config::default().grab.lost_grace_frames;
+        for _ in 0..=grace {
+            handle_detections(&[], None, 640, 360, None, &mut robot, &mut motor, &mut arm);
+        }
+        assert!(robot.miss_count > grace, "已进入搜索");
+
+        let weak = [far_ball(0.4, 516.0)];
+        handle_detections(
+            &weak, None, 640, 360, None, &mut robot, &mut motor, &mut arm,
+        );
+        assert!(robot.miss_count > grace, "单帧低置信度候选不打断搜索");
+
+        handle_detections(
+            &weak, None, 640, 360, None, &mut robot, &mut motor, &mut arm,
+        );
+        assert_eq!(robot.miss_count, 0, "两帧内再看到 → 采纳");
+        assert!(
+            motor.last_pwm.is_some_and(|(l, r)| l > 0 && r > 0),
+            "采纳后起跑追球,实得 {:?}",
+            motor.last_pwm
+        );
+    }
+
+    // ── 搜索转完一圈后放慢 ───────────────────────────────────────────────────
+
+    /// 搜索帧的间隔:实车约 19fps(logs/akars-2026-12-19T23:47:26Z.log)。
+    const FRAME_MS: u64 = 52;
+    /// 测试用全景的宽度:车转一圈,画面横向滚过这么多像素。
+    const PANORAMA_W: usize = 4096;
+    const PAN_H: usize = 64;
+    /// 车每帧横移的像素(实车常速旋转一帧几十像素)。
+    const PAN_STEP: usize = 60;
+
+    /// 车转一圈看到的“全景”:每 4 像素一列随机亮度再做 12 像素的滑动平均(模糊过的墙和
+    /// 物体),各行的对比度不同(远处亮、近处暗)。
+    fn panorama() -> Vec<u8> {
+        let mut x: u32 = 0x9E37_79B9;
+        let mut rand = move || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x >> 24
+        };
+        let blocks: Vec<u32> = (0..PANORAMA_W / 4).map(|_| rand()).collect();
+        let mut pan = vec![0u8; PAN_H * PANORAMA_W];
+        for y in 0..PAN_H {
+            let gain = 60 + (y as u32 * 80) / PAN_H as u32;
+            for i in 0..PANORAMA_W {
+                let avg: u32 = (0..3)
+                    .map(|b| blocks[(i / 4 + b) % blocks.len()])
+                    .sum::<u32>()
+                    / 3;
+                pan[y * PANORAMA_W + i] = (40 + avg * gain / 100).min(255) as u8;
+            }
+        }
+        pan
+    }
+
+    /// 车转过 `shift` 像素时相机看到的 640 宽画面。`blur` 是运动模糊的半宽(像素):车转起来
+    /// 之后一帧的曝光里画面横移几十像素,就糊成这么宽的一道。
+    fn pan_frame(pan: &[u8], shift: usize, blur: isize) -> Vec<u8> {
+        let mut f = vec![0u8; PAN_H * 640];
+        for y in 0..PAN_H {
+            for x in 0..640 {
+                let sum: u32 = (-blur..=blur)
+                    .map(|d| {
+                        let col =
+                            ((x + shift) as isize + d).rem_euclid(PANORAMA_W as isize) as usize;
+                        u32::from(pan[y * PANORAMA_W + col])
+                    })
+                    .sum();
+                f[y * 640 + x] = (sum / (2 * blur as u32 + 1)) as u8;
+            }
+        }
+        f
+    }
+
+    /// 起手头几帧车还没转开,画面不糊;之后每帧横移 [`PAN_STEP`] 像素,带运动模糊。
+    fn search_frame(pan: &[u8], k: usize) -> Vec<u8> {
+        let blur = if k < 3 { 0 } else { 6 };
+        pan_frame(pan, k * PAN_STEP, blur)
+    }
+
+    fn pan_at(t0: Instant, frame: u64) -> Instant {
+        t0 + Duration::from_millis(frame * FRAME_MS)
+    }
+
+    /// 车转回之前看过的朝向 = 转完一圈 → 放慢,只报一次;一圈之内(哪怕转了大半圈)不放慢。
+    /// 回来时不一定正好有一帧落在起手的朝向上(一圈 68.3 帧),所以靠的是和一圈里的每一帧比。
+    #[test]
+    fn search_lap_counts_a_turn_when_the_view_returns() {
+        let pan = panorama();
+        let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
+        let t0 = Instant::now();
+        let mut lap = SearchLap::default();
+        let lap_frames = (PANORAMA_W / PAN_STEP) as u64;
+        let mut detected = None;
+        for k in 0..lap_frames + 6 {
+            let frame = search_frame(&pan, k as usize);
+            let outcome = lap.step(Some((&frame, 640, PAN_H as i32)), pan_at(t0, k), max_lap);
+            assert_ne!(outcome, LapOutcome::TimedOut, "第 {k} 帧远没到兜底时长");
+            if outcome == LapOutcome::ViewReturned {
+                detected = Some(k);
+                break;
+            }
+            assert!(
+                !lap.slow,
+                "第 {k} 帧还没转完一圈(共 {lap_frames} 帧)就放慢了"
+            );
+        }
+        let k = detected.expect("转回起手朝向应认出一圈");
+        assert!(
+            (lap_frames - 3..=lap_frames + 3).contains(&k),
+            "应在转完一圈时认出,实得第 {k} 帧(一圈 {lap_frames} 帧)"
+        );
+        assert!(lap.slow);
+        assert_eq!(lap.seen_len, 0, "认出来之后不用再记画面");
+
+        let frame = search_frame(&pan, k as usize + 1);
+        assert_eq!(
+            lap.step(
+                Some((&frame, 640, PAN_H as i32)),
+                pan_at(t0, k + 1),
+                max_lap
+            ),
+            LapOutcome::None,
+            "已经放慢,不再报"
+        );
+    }
+
+    /// 碰巧和某一帧很像的孤立画面不算转完一圈:要前后连续两帧依次对上之前的前后两帧。
+    #[test]
+    fn search_lap_ignores_a_single_look_alike_frame() {
+        let pan = panorama();
+        let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
+        let t0 = Instant::now();
+        let mut lap = SearchLap::default();
+        let n = 45;
+        for k in 0..n {
+            let frame = search_frame(&pan, k);
+            let outcome = lap.step(
+                Some((&frame, 640, PAN_H as i32)),
+                pan_at(t0, k as u64),
+                max_lap,
+            );
+            assert_eq!(outcome, LapOutcome::None);
+        }
+        // 当前画面和第 15 帧一模一样,但它的前一帧(第 44 帧)对不上第 14 帧。
+        let look_alike = search_frame(&pan, 15);
+        assert_eq!(
+            lap.step(
+                Some((&look_alike, 640, PAN_H as i32)),
+                pan_at(t0, n as u64),
+                max_lap
+            ),
+            LapOutcome::None,
+            "孤立的一帧对上不算"
+        );
+        assert!(!lap.slow);
+        // 紧接着又一帧对上(第 16 帧):前后两帧依次对上 → 认出一圈。
+        let next = search_frame(&pan, 16);
+        assert_eq!(
+            lap.step(
+                Some((&next, 640, PAN_H as i32)),
+                pan_at(t0, n as u64 + 1),
+                max_lap
+            ),
+            LapOutcome::ViewReturned
+        );
+        assert!(lap.slow);
+    }
+
+    /// 车没转(画面静止)时即使和 1.5s 前一模一样也不算一圈 —— 那是卡住了,不是转回来了;
+    /// 到兜底时长才按一圈算。
+    #[test]
+    fn search_lap_falls_back_to_time_when_the_car_is_stuck() {
+        let pan = panorama();
+        let frame = search_frame(&pan, 0);
+        let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
+        let t0 = Instant::now();
+        let mut lap = SearchLap::default();
+        let frames = SEARCH_LAP_MAX_MS / FRAME_MS;
+        for k in 0..frames {
+            assert_eq!(
+                lap.step(Some((&frame, 640, PAN_H as i32)), pan_at(t0, k), max_lap),
+                LapOutcome::None,
+                "第 {k} 帧车没动,不能认圈"
+            );
+        }
+        assert!(!lap.slow);
+        assert_eq!(
+            lap.step(Some((&frame, 640, PAN_H as i32)), t0 + max_lap, max_lap),
+            LapOutcome::TimedOut
+        );
+        assert!(lap.slow);
+    }
+
+    /// 拿不到画面像素的帧(取帧失败)同样按兜底时长认圈。
+    #[test]
+    fn search_lap_falls_back_to_time_without_pixels() {
+        let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
+        let t0 = Instant::now();
+        let mut lap = SearchLap::default();
+        assert_eq!(lap.step(None, t0, max_lap), LapOutcome::None);
+        assert_eq!(
+            lap.step(None, t0 + max_lap - Duration::from_millis(1), max_lap),
+            LapOutcome::None
+        );
+        assert_eq!(lap.step(None, t0 + max_lap, max_lap), LapOutcome::TimedOut);
+        assert!(lap.slow);
+    }
+
+    #[test]
+    fn slow_turn_speed_is_clamped_to_the_first_lap_speed() {
+        let mut chassis = config::ChassisConfig::default();
+        assert_eq!(
+            slow_turn_speed(&chassis),
+            chassis.idle_speed,
+            "缺省 = 第一圈速度:外侧轮照原速,靠绕内侧轮转把整体转速放慢"
+        );
+        chassis.search_slow_speed = 0;
+        assert_eq!(slow_turn_speed(&chassis), 1, "至少给一点速度");
+        chassis.search_slow_speed = chassis.idle_speed + 50;
+        assert_eq!(
+            slow_turn_speed(&chassis),
+            chassis.idle_speed,
+            "慢速圈不该比第一圈快"
+        );
+    }
+
+    #[test]
+    fn search_command_switches_to_the_slow_pivot_after_the_first_lap() {
+        let mut chassis = config::ChassisConfig::default();
+        chassis.idle_speed = 42;
+        chassis.search_slow_speed = 38;
+        let mut lap = SearchLap::default();
+        assert_eq!(
+            search_command(&lap, &chassis),
+            (42, false),
+            "第一圈:原地转,常速"
+        );
+        lap.slow = true;
+        assert_eq!(
+            search_command(&lap, &chassis),
+            (38, true),
+            "慢速圈:绕内侧轮转,外侧轮 38"
+        );
+        lap.pivot_failed = true;
+        assert_eq!(
+            search_command(&lap, &chassis),
+            (42, false),
+            "绕轮转放弃后:原地转,常速"
+        );
+    }
+
+    #[test]
+    fn search_wheels_pivot_about_the_inner_wheel_in_the_slow_lap() {
+        // 第一圈:两轮对转,与原来的“速度 × 极性”一致。
+        assert_eq!(search_wheels(42, true, false, false), (42, -42));
+        assert_eq!(search_wheels(42, false, false, false), (-42, 42));
+        assert_eq!(search_wheels(42, true, false, true), (-42, 42));
+        assert_eq!(search_wheels(42, false, false, true), (42, -42));
+        // 慢速圈:内侧轮停住,外侧轮照原速。
+        assert_eq!(
+            search_wheels(42, true, true, false),
+            (42, 0),
+            "右转:左轮(外侧)转,右轮停"
+        );
+        assert_eq!(
+            search_wheels(42, false, true, false),
+            (0, 42),
+            "左转:右轮(外侧)转,左轮停"
+        );
+        // 左右通道反接:要停的是物理上的内侧轮,所以是交换两个通道而不是变号。
+        assert_eq!(search_wheels(42, true, true, true), (0, 42));
+        assert_eq!(search_wheels(42, false, true, true), (42, 0));
+    }
+
+    /// 第一圈(两轮对转)也触发过脱困助推 = 画面没特征或地面涩,慢速圈助推不怪绕轮转;
+    /// 第一圈一次都没助推、慢速圈却助推了,才是绕内侧轮转转不动 —— 放弃它,改回原地转,
+    /// 并且之后(确凿看到球后重新搜)也不再试。
+    #[test]
+    fn slow_turn_is_given_up_only_when_the_first_lap_did_not_need_kicks() {
+        let mut lap = SearchLap::default();
+        assert!(!lap.note_kick(true));
+        assert!(!lap.note_kick(true), "同一次助推的后几帧不重复计数");
+        assert!(!lap.note_kick(false));
+        assert!(!lap.note_kick(true));
+        assert!(!lap.note_kick(false));
+        assert_eq!(lap.first_lap_kicks, 2);
+        assert!(!lap.pivots(), "还在第一圈");
+        lap.slow = true;
+        assert!(lap.pivots());
+        assert!(!lap.note_kick(true), "第一圈也助推过:不怪绕轮转");
+        assert!(lap.pivots());
+
+        let mut lap = SearchLap::default();
+        lap.slow = true;
+        assert!(lap.pivots());
+        assert!(lap.note_kick(true), "绕轮转转不动:这一刻改回原地转");
+        assert!(!lap.pivots());
+        assert!(!lap.note_kick(true), "只报一次");
+
+        lap.restart();
+        assert!(!lap.slow, "确凿看到球后重新丢:从常速第一圈扫起");
+        assert_eq!(lap.first_lap_kicks, 0);
+        lap.slow = true;
+        assert!(!lap.pivots(), "绕轮转转不动过:下次也不再试");
+        assert!(!lap.note_kick(true));
+    }
+
+    /// 回归 logs/akars-2026-12-19T23:46:24Z.log:搜索必须连续旋转,一帧都不刹停;
+    /// 转完一圈还没找到 → 之后绕内侧轮慢慢转;绕轮转卡住 → 改回原地转;确凿看到球才清回常速。
+    #[test]
+    fn lost_search_spins_every_frame_and_slows_after_a_full_turn() {
+        let mut robot = RobotState::default();
+        let (mut motor, mut arm) = (Motor::mock_with_scale(100, 0), Arm::mock());
+        // ball_cx = 0:球最后出现在左边 → 向左搜。
+        let idle = config::Config::default().chassis.idle_speed;
+        let pwm = motor.effective_pwm(idle) as i16;
+        let pan = panorama();
+        let search = |robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, frame: &[u8]| {
+            handle_detections(
+                &[],
+                Some((frame, 640, PAN_H as i32)),
+                640,
+                PAN_H as i32,
+                None,
+                robot,
+                motor,
+                arm,
+            )
+        };
+        let grace = config::Config::default().grab.lost_grace_frames;
+        let first = search_frame(&pan, 0);
+        for _ in 0..=grace {
+            search(&mut robot, &mut motor, &mut arm, &first);
+        }
+        assert!(robot.miss_count > grace, "已进入搜索");
+
+        // 第一圈:每一帧都在两轮对转,没有任何一帧刹停。
+        let lap_frames = PANORAMA_W / PAN_STEP;
+        for k in 0..lap_frames - 2 {
+            let frame = search_frame(&pan, k);
+            search(&mut robot, &mut motor, &mut arm, &frame);
+            assert_eq!(motor.last_pwm, Some((-pwm, pwm)), "第 {k} 帧");
+            assert!(!robot.search_lap.slow, "第一圈常速");
+        }
+        // 测试里帧来得比实车快得多:把起手时刻往前挪,记下的画面就算成 2s 前的了。
+        let backdate = Duration::from_millis(SEARCH_LAP_MIN_MS + 500);
+        robot.search_lap.started = robot.search_lap.started.map(|t| t - backdate);
+        // 转回起手朝向:认出一圈 → 之后绕内侧轮转,照样每帧都在转。
+        for k in lap_frames - 2..lap_frames + 4 {
+            let frame = search_frame(&pan, k);
+            search(&mut robot, &mut motor, &mut arm, &frame);
+            let expected = if robot.search_lap.slow {
+                (0, pwm)
+            } else {
+                (-pwm, pwm)
+            };
+            assert_eq!(motor.last_pwm, Some(expected), "第 {k} 帧");
+        }
+        assert!(robot.search_lap.slow, "转完一圈应放慢");
+        assert_eq!(
+            motor.last_pwm,
+            Some((0, pwm)),
+            "向左搜:左轮(内侧)停,右轮照原速"
+        );
+
+        // 慢速圈里车卡住(画面连续静止)→ 脱困助推,并判定绕轮转转不动:改回两轮对转。
+        let stuck = search_frame(&pan, 0);
+        let mut gave_up_at = None;
+        for i in 0..STALL_FRAMES_TRIGGER as usize + 2 {
+            search(&mut robot, &mut motor, &mut arm, &stuck);
+            if !robot.search_lap.pivots() {
+                gave_up_at = Some(i);
+                break;
+            }
+        }
+        let i = gave_up_at.expect("画面静止应触发脱困助推并放弃绕轮转");
+        assert!(i > 0, "静止若干帧后才助推,实得第 {i} 帧");
+        let (l, r) = motor.last_pwm.unwrap();
+        assert!(
+            l < 0 && r > pwm,
+            "这一帧两轮对转、且是助推速度,实得 {l}/{r}(常速 {pwm})"
+        );
+        assert!(robot.search_lap.slow, "仍在慢速圈(只是不再绕轮转)");
+
+        // 低置信度候选不清圈数(多半就是那颗难认的远球);置信度够的球才清。
+        let weak = [far_ball(0.4, 516.0)];
+        handle_detections(
+            &weak, None, 640, 360, None, &mut robot, &mut motor, &mut arm,
+        );
+        handle_detections(
+            &weak, None, 640, 360, None, &mut robot, &mut motor, &mut arm,
+        );
+        assert!(robot.search_lap.slow);
+        let confident = [far_ball(0.9, 300.0)];
+        handle_detections(
+            &confident, None, 640, 360, None, &mut robot, &mut motor, &mut arm,
+        );
+        assert!(
+            !robot.search_lap.slow,
+            "确凿看到球:下次丢球从常速第一圈扫起"
+        );
+        assert!(robot.search_lap.pivot_failed, "绕轮转转不动过:下次也不再试");
     }
 }

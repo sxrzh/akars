@@ -327,10 +327,12 @@ fn run_hunt(cli: Cli) {
         eprintln!("[dbg] --frames is ignored; the hunter runs until stopped");
     }
 
+    // 识别门槛取 `[detect] conf_threshold`;没写则沿用命令行 `--conf`(缺省 0.5)。
+    let conf = config::get().detect.conf_threshold.unwrap_or(cli.conf);
     let robot_config = RobotConfig {
         inference: InferenceConfig {
             classes_num: cli.classes,
-            confidence_threshold: cli.conf,
+            confidence_threshold: conf,
             iou_threshold: cli.iou,
         },
     };
