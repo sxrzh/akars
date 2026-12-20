@@ -253,7 +253,7 @@ restart the program — no rebuild needed.
   (`tuck_pos()`), how an empty close hands back to the chase (no reopening), and
   how a deposit ends. The grab sequence closes the claw again right before the
   distance adjust and the blind turn, so when the arm goes down the jaws open
-  during the 1 s descent instead of already being wide open — a wide-open claw
+  during the descent instead of already being wide open — a wide-open claw
   coming down is the wider silhouette and knocks an off-centre ball away with a
   jaw tip first. The first ball and the re-grab after an empty close used to be
   the two exceptions (they waited with the jaws open); both now take the same
@@ -261,6 +261,25 @@ restart the program — no rebuild needed.
   release could not be confirmed the claw is left open so an unfallen ball is
   not gripped again (`[bucket] deposit: keeping claw open`); the next grab
   sequence closes it.
+- **Arm and claw speed is one number: `[arm] grab_move_time_ms`.** Every arm or
+  claw motion — the descent with the claw opening, the close, the lift, and the
+  deposit's release, arm return and re-close — is sent with it as the servo's
+  travel time (500 ms by default; it was 1000 ms for the grab and a hard-coded
+  900 ms at the bucket). Smaller is faster; below what the servo can physically
+  do it just moves flat out, so a too-small value only means the motion no
+  longer matches the number. The three waits after the grab steps
+  (`grab_settle_pre_close_ms`, `grab_settle_close_ms`, `grab_settle_lift_ms`;
+  800/600/700 ms) include the motion and are clamped to never be shorter than
+  `grab_move_time_ms`, so the claw cannot start closing while the arm is still
+  going down even if only the move time is retuned; a test keeps the built-in
+  default, the example and `akars.toml` self-consistent. At the bucket the
+  release and the arm return are confirmed by reading the servo positions back,
+  and polling starts once the motion is half done (never later than the old
+  550/450 ms), so each step ends as soon as the servo has arrived. A grab now
+  blocks for 2.1 s instead of 3.7 s. To go faster, lower `grab_move_time_ms` and
+  the three waits with it; back off if the ball is knocked away as the claw comes
+  down, slips out during the lift, or the arm visibly arrives after the claw. The
+  `[arm] grab: move …ms, wait …/…/…ms` line in the log shows what is in effect.
 - The grab trigger compares an **EMA-filtered** ball area ratio (`[grab]
   area_filter_alpha`) against `grab_area` with a **hysteresis band** (`[grab]
   grab_hysteresis_frac`, a fraction of `grab_area`): jitter of the raw YOLO box

@@ -87,10 +87,10 @@ servo0_lift = 150.0      # 舵机0 抬起(持球)
 servo1_lift = 95.0      # 舵机1 抬起(持球)
 grab_verify = true                     # 闭爪后读回夹角,判断是否真的夹到球(这两项属于 [arm],写在 [grab] 下不会生效)
 grab_close_tolerance_deg = 20.0        # 空合判定容差:闭合角收紧了 5°,容差同步放宽 5°,“空合/夹住”分界线仍是 55°
-grab_move_time_ms = 1000              # 每条 set_angle 指令的运动时长
-grab_settle_pre_close_ms = 1500       # 伸到最低、张爪后的等待
-grab_settle_close_ms = 1000           # 闭爪后的等待
-grab_settle_lift_ms = 1200            # 抬起后的等待
+grab_move_time_ms = 500               # 手臂、夹爪每条运动指令的时长,越小越快:抓球的下爪/合爪/抬起和放球的松爪/回位/合爪都用它(原 1000)
+grab_settle_pre_close_ms = 800        # 伸到最低、张爪后的等待,含运动本身,实际不会短于 grab_move_time_ms(原 1500)
+grab_settle_close_ms = 600            # 闭爪后的等待,含运动本身(原 1000)
+grab_settle_lift_ms = 700             # 抬起后的等待,含运动本身(原 1200)
 
 # ── 电机映射:PWM 缩放与死区下限(ppr/pwm_freq 随 CMD_CONFIG 下发) ──
 [motor]

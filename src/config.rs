@@ -304,9 +304,11 @@ pub struct BucketConfig {
     pub center_dead_zone: i32,
     /// 放球前的硬刹时长(ms)。
     pub brake_ms: u64,
-    /// 松爪放球阶段的最长等待(ms);≥550ms 后一旦读到夹爪张开到位就提前结束。
+    /// 松爪放球阶段的最长等待(ms);运动走完一半(不超过 550ms)后开始读回夹爪角度,
+    /// 一旦读到张开到位就提前结束。
     pub deposit_ms: u64,
-    /// 倒车后机械臂回待抓位的最长等待(ms);≥450ms 后一旦读到舵机1到位就提前收工。
+    /// 倒车后机械臂回待抓位的最长等待(ms);运动走完一半(不超过 450ms)后开始读回舵机1角度,
+    /// 一旦读到到位就提前收工。
     pub home_ms: u64,
     /// 放完球后的倒退时长(ms),排在动爪之前:松爪确认后手臂保持持球位、爪子张开
     /// 直线退出桶沿,退完才让机械臂回待抓位、合爪(贴着桶抬臂/合爪会把爪子挂在桶沿上)。
@@ -376,13 +378,14 @@ pub struct ArmConfig {
     /// 空合判定容差(度):读回角度在闭合角以上此值以内仍算"空合"。
     /// 分界线是“闭合角 + 此值”,会跟着闭合角走 —— 收紧闭合角时要把这里放大同样的度数。
     pub grab_close_tolerance_deg: f32,
-    /// 每条 set_angle 指令的运动时长(time_ms)。
+    /// 手臂、夹爪每条运动指令的时长(毫秒):越小动作越快。抓球的三段运动和放球的松爪、
+    /// 回位、合爪都用它,是机械臂快慢的唯一旋钮。
     pub grab_move_time_ms: i32,
-    /// grab() 第 1 步(伸到最低、张爪)后的等待。
+    /// grab() 第 1 步(伸到最低、张爪)后的等待,含运动本身;实际不会短于 `grab_move_time_ms`。
     pub grab_settle_pre_close_ms: u64,
-    /// grab() 第 2 步(闭爪)后的等待。
+    /// grab() 第 2 步(闭爪)后的等待,含运动本身;实际不会短于 `grab_move_time_ms`。
     pub grab_settle_close_ms: u64,
-    /// grab() 第 3 步(抬起)后的等待。
+    /// grab() 第 3 步(抬起)后的等待,含运动本身;实际不会短于 `grab_move_time_ms`。
     pub grab_settle_lift_ms: u64,
     /// 程序启动初始化完成后爪子开合的次数(0 或负数时跳过)。
     pub startup_claw_cycles: i32,
@@ -406,10 +409,10 @@ impl Default for ArmConfig {
             servo1_lift: SERVO1_LIFT,
             grab_verify: GRAB_VERIFY,
             grab_close_tolerance_deg: GRAB_CLOSE_TOLERANCE_DEG,
-            grab_move_time_ms: 1000,
-            grab_settle_pre_close_ms: 1500,
-            grab_settle_close_ms: 1000,
-            grab_settle_lift_ms: 1200,
+            grab_move_time_ms: 500,
+            grab_settle_pre_close_ms: 800,
+            grab_settle_close_ms: 600,
+            grab_settle_lift_ms: 700,
             startup_claw_cycles: STARTUP_CLAW_CYCLES,
             startup_claw_hold_ms: STARTUP_CLAW_HOLD_MS,
         }
@@ -838,5 +841,58 @@ turn_pulse_speed = 33
         assert_eq!(example.bucket.brake_ms, 200);
         assert_eq!(example.bucket.deposit_ms, 950);
         assert_eq!(example.bucket.home_ms, 900);
+    }
+
+    /// 机械臂快慢只有一个旋钮 `grab_move_time_ms`;抓球三段的等待是含运动的总时长,
+    /// 不能比运动还短,否则手臂还没落到底夹爪就开始合。内置默认、示例配置、本车的
+    /// akars.toml 三份都不能自带这种自相矛盾的组合。
+    #[test]
+    fn arm_waits_never_shorter_than_the_move() {
+        for (name, cfg) in [
+            ("default", Config::default()),
+            (
+                "akars.example.toml",
+                toml::from_str(include_str!("../akars.example.toml")).unwrap(),
+            ),
+            (
+                "akars.toml",
+                toml::from_str(include_str!("../akars.toml")).unwrap(),
+            ),
+        ] {
+            let arm = cfg.arm;
+            let (pre, close, lift) = (
+                arm.grab_settle_pre_close_ms,
+                arm.grab_settle_close_ms,
+                arm.grab_settle_lift_ms,
+            );
+            assert!(arm.grab_move_time_ms > 0, "{name}: 运动时长应为正");
+            assert!(
+                pre > arm.grab_move_time_ms as u64,
+                "{name}: 下爪后的等待 {pre} 应留出余量"
+            );
+            assert!(
+                close > arm.grab_move_time_ms as u64,
+                "{name}: 闭爪后的等待 {close} 应留出余量"
+            );
+            assert!(
+                lift > arm.grab_move_time_ms as u64,
+                "{name}: 抬起后的等待 {lift} 应留出余量"
+            );
+            eprintln!(
+                "{name}: move {}ms, wait {pre}/{close}/{lift}ms",
+                arm.grab_move_time_ms
+            );
+        }
+        assert_eq!(Config::default().arm.grab_move_time_ms, 500);
+
+        let cfg: Config = toml::from_str(
+            "[arm]\ngrab_move_time_ms = 350\ngrab_settle_pre_close_ms = 700\n\
+             grab_settle_close_ms = 450\ngrab_settle_lift_ms = 550\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.arm.grab_move_time_ms, 350);
+        assert_eq!(cfg.arm.grab_settle_pre_close_ms, 700);
+        assert_eq!(cfg.arm.grab_settle_close_ms, 450);
+        assert_eq!(cfg.arm.grab_settle_lift_ms, 550);
     }
 }

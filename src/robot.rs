@@ -1,4 +1,4 @@
-use crate::arm::{Arm, CLAW_SERVO_ID, GrabVerdict};
+use crate::arm::{Arm, CLAW_SERVO_ID, GrabVerdict, grab_wait_ms};
 use crate::bucket::{
     self, BREAKAWAY_TARGET_PWM, BucketOutcome, ColumnProfile, LumaSnapshot, MotionStallKick,
     STALL_COOLDOWN_MS, STALL_KICK_MS, STALL_LUMA_DIFF_THRESH,
@@ -1837,7 +1837,8 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32, now: Instant, arm: &mut A
 /// 车已停稳、这一帧量到面积比 `area`:在下爪带里就直接盲转下爪;太近/太远先精调。
 /// 停稳后的原始面积比就是"球离爪子多远",它对了,爪子才落在球心而不是球的前/后半截。
 ///
-/// 抓取序列一开始就让夹爪合拢:合拢要约 1s,距离微调加盲转差不多就是这段时间。待命时张着的
+/// 抓取序列一开始就让夹爪合拢:合拢用的时间就是 `grab_move_time_ms`,距离微调加盲转差不多就是
+/// 这段时间。待命时张着的
 /// 爪子(放球没确认松开、网页端点了“预备”)从这里起也和放完球回来一样 —— 下爪时合拢着随手臂
 /// 下沉、在行程里才张开。已经合拢的(启动、放完球、空合之后)这条指令不产生动作。
 fn plan_grab_distance(robot: &mut RobotState, area: f32, arm: &mut Arm) {
@@ -1888,7 +1889,8 @@ fn plan_grab_distance(robot: &mut RobotState, area: f32, arm: &mut Arm) {
 /// `bucket.is_active()` 分支接管。`bucket_mode` 为假(旧行为):回初始位置 → 原地松爪 →
 /// 合爪 → 继续追球。
 ///
-/// 单独抽出来是因为 `arm.grab()` 阻塞约 3.7s(`arm.rs:62-75`),想验证这一段就得绕开它。
+/// 单独抽出来是因为 `arm.grab()` 要阻塞到三段运动和等待走完(见 `arm.rs` 的 `grab_steps`),
+/// 想验证这一段就得绕开它。
 fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict: GrabVerdict) {
     if matches!(verdict, GrabVerdict::Missed { .. }) {
         // 空合:爪子里没有球,本来就已经合拢在待抓位 —— 不必再开爪归位,直接回追球重新走一轮
@@ -2084,7 +2086,7 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             // 而帧周期(~60ms,相机卡顿时更久)直接量化了脉冲长度 —— 同一条命令
             // 有时只转半截、有时一股脑转过去,落爪位置跟着漂。
             blind_turn_sequence(motor);
-            // arm.grab() 阻塞约 3.7s,结束时夹爪闭合、机械臂停在 LIFT 位。
+            // arm.grab() 走完三段运动和等待才返回,结束时夹爪闭合、机械臂停在 LIFT 位。
             // 返回值是抬臂后读回的夹爪角度:夹到球才会走向桶/放球,空合(含抬臂
             // 途中掉球)则回追球重来。
             let verdict = arm.grab();
@@ -2112,10 +2114,7 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             // 爪子在上一步已经张开,这里是幂等重发,确保夹爪确实松开。
             arm.release();
             // 至少等夹爪走完张开的行程再合拢,否则球还没松开就又被夹回去。
-            let home_ms = cfg
-                .grab
-                .grab_home_ms
-                .max(cfg.arm.grab_move_time_ms.max(0) as u64);
+            let home_ms = grab_wait_ms(&cfg.arm, cfg.grab.grab_home_ms);
             robot.grab_phase = GrabPhase::Homing {
                 until: now + Duration::from_millis(home_ms),
             };

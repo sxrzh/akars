@@ -79,10 +79,10 @@ servo0_lift = 120.0      # 舵机0 抬起(持球)
 servo1_lift = 185.0      # 舵机1 抬起(持球)
 grab_verify = true                    # 闭爪后读回夹角(PRAD 回包)判断是否真的夹到球;空合则回追球重抓,不进桶流程
 grab_close_tolerance_deg = 15.0       # 空合判定容差:读回角度 ≤ 闭合角+此值 视为没夹到(伺服回差/标定误差不算)
-grab_move_time_ms = 1000              # 每条 set_angle 指令的运动时长
-grab_settle_pre_close_ms = 1500       # 伸到最低、张爪后的等待
-grab_settle_close_ms = 1000           # 闭爪后的等待
-grab_settle_lift_ms = 1200            # 抬起后的等待
+grab_move_time_ms = 500               # 手臂、夹爪每条运动指令的时长,越小越快:抓球的下爪/合爪/抬起和放球的松爪/回位/合爪都用它
+grab_settle_pre_close_ms = 800        # 伸到最低、张爪后的等待,含运动本身,实际不会短于 grab_move_time_ms
+grab_settle_close_ms = 600            # 闭爪后的等待,含运动本身
+grab_settle_lift_ms = 700             # 抬起后的等待,含运动本身
 startup_claw_cycles = 0               # 启动初始化完成后爪子开合次数(0 = 跳过)
 startup_claw_hold_ms = 1000           # 启动爪子每次开合后的等待时长(ms)
 
@@ -108,8 +108,8 @@ k_turn = 20.0                  # 比例转向增益:bias = k_turn × 偏差 / �
 max_bias = 14                  # 转向 bias 上限(单轮加减的最大幅值)
 center_dead_zone = 15          # 中心死区(全分辨率像素),桶大目标不需要亚像素级对准
 brake_ms = 200                 # 放球前硬刹时长(低速靠桶后短刹停稳即可,避免桶前空等)
-deposit_ms = 950               # 松爪放球最长等待(≥550ms 真实墙钟后轮询 #002PRAD!,张开到 ≥open-15° 即刻提前抬臂)
-home_ms = 900                  # 倒车后机械臂回待抓位的最长等待(≥450ms 真实墙钟后轮询 #001PRAD!,到位即刻合爪收工)
+deposit_ms = 950               # 松爪放球最长等待(运动走完一半后开始轮询 #002PRAD!,张开到 ≥open-15° 即刻提前抬臂)
+home_ms = 900                  # 倒车后机械臂回待抓位的最长等待(运动走完一半后开始轮询 #001PRAD!,到位即刻合爪收工)
 deposit_backoff_ms = 300       # 松爪放球后先保持持球位、张爪直线倒这一段退出桶沿,退完再抬臂归位、合爪;0 = 不退(臂在桶口原地回位)
 
 # ── 电机映射:PWM 缩放与死区下限(ppr/pwm_freq 随 CMD_CONFIG 下发) ──

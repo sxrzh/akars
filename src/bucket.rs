@@ -104,15 +104,27 @@ pub(crate) const BUCKET_LOST_FRAMES: i32 = 10;
 pub(crate) const BUCKET_CONFIRM_CNT: i32 = 3;
 /// 放球前的硬刹时长（ms）：低速蠕行靠桶后短刹停稳即可，避免在桶前空等浪费时间。
 pub(crate) const BUCKET_BRAKE_MS: u64 = 200;
-/// 放球/抬臂/合爪单步舵机运动时长（ms）：给足可靠力矩走完行程，避免半途被抬臂打断夹着球退回。
-const BUCKET_DEPOSIT_MOVE_MS: i32 = 900;
-/// 松爪后允许开始轮询 `#002PRAD!` 提前结束放球等待的最短真实墙钟时间（ms）。
+/// 放球时松爪/抬臂/合爪单步舵机运动时长（ms）：跟 `[arm] grab_move_time_ms`，和抓球共用
+/// 同一个快慢旋钮。填了负数按 0 计，不会拼出非法指令。
+fn deposit_move_ms(a: &config::ArmConfig) -> i32 {
+    a.grab_move_time_ms.max(0)
+}
+/// 松爪后最早开始轮询 `#002PRAD!` 的等待上限（ms）：实际不晚于运动时长的一半，见
+/// [`deposit_poll_min_ms`]。
 const BUCKET_DEPOSIT_RELEASE_MIN_MS: u64 = 550;
-/// 机械臂开始回待抓位后，允许开始轮询 `#001PRAD!` 提前收工的最短真实墙钟等待（ms）。
+/// 机械臂开始回待抓位后最早开始轮询 `#001PRAD!` 的等待上限（ms），同样不超过运动时长的一半。
 const BUCKET_DEPOSIT_LIFT_MIN_MS: u64 = 450;
-/// 松爪放球阶段的最长等待上限（ms）：正常 ≥550ms 后一旦实测夹爪张开到位即刻提前进入倒车。
+
+/// 放球时松爪、回位两段等待最早开始读回角度的时刻：运动走完一半之后，且不超过原来的固定值
+/// `cap_ms`（运动时长比它还长时保持原样）。到位与否由读回的角度说了算，早读只是白读，
+/// 所以只要不早于动作可能完成的时刻即可；运动调快以后轮询跟着提前，不必干等。
+fn deposit_poll_min_ms(cap_ms: u64, move_ms: i32) -> u64 {
+    cap_ms.min(move_ms.max(0) as u64 / 2)
+}
+
+/// 松爪放球阶段的最长等待上限（ms）：运动走完一半后一旦实测夹爪张开到位即刻提前进入倒车。
 pub(crate) const BUCKET_DEPOSIT_MS: u64 = 950;
-/// 机械臂回待抓位阶段的最长等待上限（ms）：正常 ≥450ms 后一旦实测舵机1到位即刻提前合爪收工。
+/// 机械臂回待抓位阶段的最长等待上限（ms）：运动走完一半后一旦实测舵机1到位即刻提前合爪收工。
 pub(crate) const BUCKET_HOME_MS: u64 = 900;
 /// 放完球后的**倒退时长**（ms），**排在动爪之前**：松爪确认后手臂保持持球位、爪子
 /// 张开直线退出，退完才让机械臂回待抓位、合爪。球是在桶口上方放下的，车还贴着桶就去
@@ -1191,7 +1203,8 @@ impl BucketTrack {
     /// 让机械臂回待抓位（舵机0/1，不动夹爪）并进入 `DepositLift`，之后逐帧确认到位。
     /// 未到位时的补发也走这里，所以不碰 `lift_retries`（由进入本阶段的地方清零）。
     fn begin_arm_return(&mut self, arm: &mut Arm, now: Instant, release_confirmed: bool) {
-        arm.lift_arm_only_timed(BUCKET_DEPOSIT_MOVE_MS);
+        let move_ms = deposit_move_ms(&config::get().arm);
+        arm.lift_arm_only_timed(move_ms);
         self.phase = BucketPhase::DepositLift {
             started: now,
             until: now + Duration::from_millis(config::get().bucket.home_ms),
@@ -1199,9 +1212,8 @@ impl BucketTrack {
         };
         self.phase_frames = 0;
         eprintln!(
-            "[bucket] deposit: returning arm to ready (servo1->{:.0}°, {}ms)",
-            config::get().arm.servo1_ready,
-            BUCKET_DEPOSIT_MOVE_MS
+            "[bucket] deposit: returning arm to ready (servo1->{:.0}°, {move_ms}ms)",
+            config::get().arm.servo1_ready
         );
     }
 
@@ -1230,9 +1242,10 @@ impl BucketTrack {
                     motor.brake();
                     return BucketOutcome::Busy;
                 }
-                // 停稳 → 立即张开夹爪（BUCKET_DEPOSIT_MOVE_MS 行程，配合提前开角检测缩短桶前等待）。
+                // 停稳 → 立即张开夹爪（grab_move_time_ms 行程，配合提前开角检测缩短桶前等待）。
+                let move_ms = deposit_move_ms(&config::get().arm);
                 motor.standby();
-                arm.release_timed(BUCKET_DEPOSIT_MOVE_MS);
+                arm.release_timed(move_ms);
                 self.release_retries = 0;
                 self.phase = BucketPhase::DepositRelease {
                     started: now,
@@ -1240,9 +1253,8 @@ impl BucketTrack {
                 };
                 self.phase_frames = 0;
                 eprintln!(
-                    "[bucket] deposit: braking done, opening claw to {:.0}° ({}ms)",
-                    config::get().arm.id2_angle_open,
-                    BUCKET_DEPOSIT_MOVE_MS
+                    "[bucket] deposit: braking done, opening claw to {:.0}° ({move_ms}ms)",
+                    config::get().arm.id2_angle_open
                 );
                 BucketOutcome::Busy
             }
@@ -1250,11 +1262,16 @@ impl BucketTrack {
             BucketPhase::DepositRelease { started, until } => {
                 motor.standby();
                 let elapsed = now.saturating_duration_since(started);
-                let poll_ready = elapsed >= Duration::from_millis(BUCKET_DEPOSIT_RELEASE_MIN_MS);
+                let move_ms = deposit_move_ms(&config::get().arm);
+                let poll_ready = elapsed
+                    >= Duration::from_millis(deposit_poll_min_ms(
+                        BUCKET_DEPOSIT_RELEASE_MIN_MS,
+                        move_ms,
+                    ));
                 if now < until && !poll_ready {
                     return BucketOutcome::Busy;
                 }
-                // 过了最短 550ms 真实墙钟后再读回夹爪实测开角：
+                // 过了最短真实墙钟（运动走完一半）后再读回夹爪实测开角：
                 // 判据收紧到 `id2_angle_open - 15°`（如 125°，远高于持球角 ~65-110°），
                 // 防止爪子尚未张开或刚微松就倒车、把球夹着带走。
                 let arm_cfg = config::get().arm;
@@ -1270,7 +1287,7 @@ impl BucketTrack {
                                     elapsed.as_millis(),
                                     self.release_retries
                                 );
-                                arm.release_timed(BUCKET_DEPOSIT_MOVE_MS);
+                                arm.release_timed(move_ms);
                                 self.phase = BucketPhase::DepositRelease {
                                     started: now,
                                     until: now + Duration::from_millis(cfg.deposit_ms),
@@ -1360,7 +1377,12 @@ impl BucketTrack {
             } => {
                 motor.standby();
                 let elapsed = now.saturating_duration_since(started);
-                let poll_ready = elapsed >= Duration::from_millis(BUCKET_DEPOSIT_LIFT_MIN_MS);
+                let move_ms = deposit_move_ms(&config::get().arm);
+                let poll_ready = elapsed
+                    >= Duration::from_millis(deposit_poll_min_ms(
+                        BUCKET_DEPOSIT_LIFT_MIN_MS,
+                        move_ms,
+                    ));
                 if now < until && !poll_ready {
                     return BucketOutcome::Busy;
                 }
@@ -1405,7 +1427,7 @@ impl BucketTrack {
                 // 机械臂已回待抓位：仅当松爪确认成功时才合爪；若松爪未确认则保持张爪，
                 // 绝不把未落的球重新夹紧。
                 if release_confirmed {
-                    arm.close_claw_timed(BUCKET_DEPOSIT_MOVE_MS);
+                    arm.close_claw_timed(move_ms);
                     eprintln!("[bucket] deposit: closing claw, handing back to chase");
                 } else {
                     eprintln!("[bucket] deposit: keeping claw open, handing back to chase");
@@ -2305,7 +2327,9 @@ mod tests {
         assert_eq!(t2 - t1, Duration::from_millis(BUCKET_DEPOSIT_MS));
 
         // 松爪未满最短真实墙钟等待前，连续多帧也不得提前进入倒车。
-        for step_ms in (50..BUCKET_DEPOSIT_RELEASE_MIN_MS).step_by(50) {
+        let move_ms = deposit_move_ms(&config::get().arm);
+        let release_min = deposit_poll_min_ms(BUCKET_DEPOSIT_RELEASE_MIN_MS, move_ms);
+        for step_ms in (50..release_min).step_by(50) {
             rig.step(&bucket_frame(), t1 + Duration::from_millis(step_ms));
             assert!(
                 matches!(rig.track.phase(), BucketPhase::DepositRelease { .. }),
@@ -2354,7 +2378,8 @@ mod tests {
         assert_eq!(t_lift - t_back, Duration::from_millis(BUCKET_HOME_MS));
 
         // 回位未满最短真实墙钟等待前，连续多帧也不得提前收工。
-        for step_ms in (50..BUCKET_DEPOSIT_LIFT_MIN_MS).step_by(50) {
+        let lift_min = deposit_poll_min_ms(BUCKET_DEPOSIT_LIFT_MIN_MS, move_ms);
+        for step_ms in (50..lift_min).step_by(50) {
             rig.step(&bucket_frame(), t_back + Duration::from_millis(step_ms));
             assert!(
                 matches!(rig.track.phase(), BucketPhase::DepositLift { .. }),
@@ -2375,27 +2400,18 @@ mod tests {
     #[test]
     fn deposit_reverses_before_moving_the_arm_or_claw() {
         let arm_cfg = config::get().arm;
-        let claw_open = format_move_command(
-            2,
-            angle_to_pulse(arm_cfg.id2_angle_open),
-            BUCKET_DEPOSIT_MOVE_MS,
-        );
-        let claw_close = format_move_command(
-            2,
-            angle_to_pulse(arm_cfg.id2_angle_close),
-            BUCKET_DEPOSIT_MOVE_MS,
-        );
+        // 放球的舵机速度跟 [arm] grab_move_time_ms,和抓球共用一个旋钮。
+        let move_ms = deposit_move_ms(&config::get().arm);
+        assert_eq!(move_ms, arm_cfg.grab_move_time_ms);
+        // 时长填了负数:按 0 计,不会拼出带负号的指令。
+        let mut broken = arm_cfg;
+        broken.grab_move_time_ms = -5;
+        assert_eq!(deposit_move_ms(&broken), 0);
+        let claw_open = format_move_command(2, angle_to_pulse(arm_cfg.id2_angle_open), move_ms);
+        let claw_close = format_move_command(2, angle_to_pulse(arm_cfg.id2_angle_close), move_ms);
         let arm_return = vec![
-            format_move_command(
-                0,
-                angle_to_pulse(arm_cfg.servo0_ready),
-                BUCKET_DEPOSIT_MOVE_MS,
-            ),
-            format_move_command(
-                1,
-                angle_to_pulse(arm_cfg.servo1_ready),
-                BUCKET_DEPOSIT_MOVE_MS,
-            ),
+            format_move_command(0, angle_to_pulse(arm_cfg.servo0_ready), move_ms),
+            format_move_command(1, angle_to_pulse(arm_cfg.servo1_ready), move_ms),
         ];
 
         let mut rig = Rig::new();
@@ -2455,6 +2471,118 @@ mod tests {
             .find(|c| c.starts_with("#002"))
             .expect("收工前应发出合爪指令");
         assert_eq!(last_claw, &claw_close);
+    }
+
+    /// 轮询起点跟随运动时长:动作走完一半才开始读回角度,且不超过原来的固定值
+    /// (运动时长非法时为 0,不会因负数溢出)。
+    #[test]
+    fn deposit_poll_start_follows_the_move_time() {
+        assert_eq!(deposit_poll_min_ms(BUCKET_DEPOSIT_RELEASE_MIN_MS, 500), 250);
+        assert_eq!(deposit_poll_min_ms(BUCKET_DEPOSIT_LIFT_MIN_MS, 500), 250);
+        assert_eq!(deposit_poll_min_ms(BUCKET_DEPOSIT_RELEASE_MIN_MS, 900), 450);
+        assert_eq!(
+            deposit_poll_min_ms(BUCKET_DEPOSIT_RELEASE_MIN_MS, 2000),
+            550,
+            "运动很长时不超过原来的固定值"
+        );
+        assert_eq!(deposit_poll_min_ms(BUCKET_DEPOSIT_LIFT_MIN_MS, 2000), 450);
+        assert_eq!(deposit_poll_min_ms(BUCKET_DEPOSIT_RELEASE_MIN_MS, -1), 0);
+        assert_eq!(deposit_poll_min_ms(BUCKET_DEPOSIT_RELEASE_MIN_MS, 0), 0);
+    }
+
+    /// 松爪等待靠读回角度提前结束:运动走完一半之前不读(哪怕爪子已张开也原地等),
+    /// 之后每帧读一次,一旦张开到位立刻进入倒车,不必等满 deposit_ms。
+    #[test]
+    fn deposit_release_polls_after_half_the_move_and_leaves_early() {
+        let arm_cfg = config::get().arm;
+        let move_ms = deposit_move_ms(&arm_cfg);
+        let poll_min = deposit_poll_min_ms(BUCKET_DEPOSIT_RELEASE_MIN_MS, move_ms);
+        assert!(
+            poll_min * 2 < BUCKET_DEPOSIT_MS,
+            "轮询起点 {poll_min}ms 应明显早于最长等待 {BUCKET_DEPOSIT_MS}ms"
+        );
+        let still_closed = angle_to_pulse(arm_cfg.id2_angle_close + 10.0);
+        let opened = angle_to_pulse(arm_cfg.id2_angle_open - 2.0);
+
+        let mut rig = Rig::new();
+        let now = Instant::now();
+        rig.track.start();
+        rig.track.phase = BucketPhase::DepositRelease {
+            started: now,
+            until: now + Duration::from_millis(BUCKET_DEPOSIT_MS),
+        };
+        rig.arm.queue_position_replies([still_closed, opened]);
+
+        // 未到起点:不读,等。
+        assert_eq!(
+            rig.step(&bucket_frame(), now + Duration::from_millis(poll_min - 50)),
+            BucketOutcome::Busy
+        );
+        assert!(matches!(
+            rig.track.phase(),
+            BucketPhase::DepositRelease { .. }
+        ));
+        // 起点到了,读到爪子还没张开:继续等。
+        assert_eq!(
+            rig.step(&bucket_frame(), now + Duration::from_millis(poll_min)),
+            BucketOutcome::Busy
+        );
+        assert!(matches!(
+            rig.track.phase(),
+            BucketPhase::DepositRelease { .. }
+        ));
+        // 下一帧读到张开到位:不等满最长等待,直接倒车。
+        assert_eq!(
+            rig.step(&bucket_frame(), now + Duration::from_millis(poll_min + 60)),
+            BucketOutcome::Busy
+        );
+        let BucketPhase::DepositBackoff {
+            release_confirmed, ..
+        } = rig.track.phase()
+        else {
+            panic!("张开到位应立刻进入倒车,实得 {:?}", rig.track.phase());
+        };
+        assert!(release_confirmed);
+    }
+
+    /// 回位等待同样靠读回提前结束:起点之前不读;舵机1 还在路上就等,一进待抓位 30° 以内
+    /// 就合爪收工,合爪指令用的也是 grab_move_time_ms。
+    #[test]
+    fn deposit_lift_polls_after_half_the_move_and_leaves_early() {
+        let arm_cfg = config::get().arm;
+        let move_ms = deposit_move_ms(&arm_cfg);
+        let poll_min = deposit_poll_min_ms(BUCKET_DEPOSIT_LIFT_MIN_MS, move_ms);
+        let on_the_way = angle_to_pulse(arm_cfg.servo1_ready + 60.0);
+        let arrived = angle_to_pulse(arm_cfg.servo1_ready + 10.0);
+
+        let mut rig = Rig::new();
+        let now = Instant::now();
+        rig.track.start();
+        rig.track.phase = BucketPhase::DepositLift {
+            started: now,
+            until: now + Duration::from_millis(BUCKET_HOME_MS),
+            release_confirmed: true,
+        };
+        rig.arm.queue_position_replies([on_the_way, arrived]);
+
+        // 未到起点:不读,等。
+        assert_eq!(
+            rig.step(&bucket_frame(), now + Duration::from_millis(poll_min - 50)),
+            BucketOutcome::Busy
+        );
+        // 起点到了,但舵机1 还没回到位:继续等。
+        assert_eq!(
+            rig.step(&bucket_frame(), now + Duration::from_millis(poll_min)),
+            BucketOutcome::Busy
+        );
+        assert!(matches!(rig.track.phase(), BucketPhase::DepositLift { .. }));
+        // 下一帧读到到位:合爪并收工。
+        assert_eq!(
+            rig.step(&bucket_frame(), now + Duration::from_millis(poll_min + 60)),
+            BucketOutcome::Finished
+        );
+        let claw_close = format_move_command(2, angle_to_pulse(arm_cfg.id2_angle_close), move_ms);
+        assert_eq!(rig.arm.sent_commands().last(), Some(&claw_close));
     }
 
     /// 没配置倒退（`deposit_backoff_ms = 0`）时机械臂原地回位，之后沿用一段归位等待再收工。

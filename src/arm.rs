@@ -4,6 +4,9 @@ use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use std::collections::VecDeque;
+
 // 舵机角度实测标定。整条抓取序列就四组姿势,对照着改:
 //
 //   姿势              舵机0   舵机1   舵机2(爪)
@@ -17,7 +20,7 @@ use std::time::{Duration, Instant};
 //
 // 追球待命时夹爪是**合拢**的:启动走 `tuck_pos()`,空合之后不再开爪,放完球回待抓位后也会合爪
 // (免得旋转时勾到桶沿;松球没确认成功时例外,保持张开)。抓取序列一开始(`plan_grab_distance`)
-// 还会再合一次,所以每次下爪夹爪都是合拢着随手臂下沉、在这 1s 行程里才张开(`grab()` 同时下发
+// 还会再合一次,所以每次下爪夹爪都是合拢着随手臂下沉、在下沉行程里才张开(`grab()` 同时下发
 // 三路指令)。张开的爪子下沉时更宽,球稍有偏差就先被爪尖碰乱;现场反馈张开着下沉的两种情况
 // (第一颗球、空合重抓)失败率高于后面的球,所以统一成合拢待命。
 pub(crate) const ID2_ANGLE_OPEN: f32 = 140.0;
@@ -69,6 +72,9 @@ pub struct Arm {
     /// 测试桩用:记录发出去的每条舵机指令,用来断言各动作的先后顺序。
     #[cfg(test)]
     commands: Vec<String>,
+    /// 测试桩用:预设的位置应答(脉宽),按被读的先后依次出队;空了就等于没硬件,读不到位置。
+    #[cfg(test)]
+    position_replies: VecDeque<i32>,
 }
 
 impl Arm {
@@ -78,7 +84,14 @@ impl Arm {
         Self {
             port: None,
             commands: Vec::new(),
+            position_replies: VecDeque::new(),
         }
+    }
+
+    /// 测试桩:预设接下来几次位置读取的应答(脉宽),按读取先后依次出队。
+    #[cfg(test)]
+    pub(crate) fn queue_position_replies(&mut self, pulses: impl IntoIterator<Item = i32>) {
+        self.position_replies.extend(pulses);
     }
 
     /// 测试桩记录到的全部舵机指令(按发出顺序)。
@@ -93,6 +106,8 @@ impl Arm {
             port: Some(SerialPort::open(device, baudrate, false)?),
             #[cfg(test)]
             commands: Vec::new(),
+            #[cfg(test)]
+            position_replies: VecDeque::new(),
         })
     }
 
@@ -113,19 +128,18 @@ impl Arm {
     }
 
     /// 跑完整条抓取序列,并返回夹爪闭合后的判定(见 [`GrabVerdict`])。
+    /// 三段运动的快慢都由 `[arm] grab_move_time_ms` 决定,默认整段阻塞约 2.1s。
     pub fn grab(&mut self) -> GrabVerdict {
         let a = config::get().arm;
-        self.set_angle(0, a.servo0_grab, a.grab_move_time_ms);
-        self.set_angle(1, a.servo1_grab, a.grab_move_time_ms);
-        self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
-        sleep_ms(a.grab_settle_pre_close_ms);
-
-        self.set_angle(2, a.id2_angle_close, a.grab_move_time_ms);
-        sleep_ms(a.grab_settle_close_ms);
-
-        self.set_angle(0, a.servo0_lift, a.grab_move_time_ms);
-        self.set_angle(1, a.servo1_lift, a.grab_move_time_ms);
-        sleep_ms(a.grab_settle_lift_ms);
+        let steps = grab_steps(&a);
+        eprintln!(
+            "[arm] grab: move {}ms, wait {}/{}/{}ms",
+            a.grab_move_time_ms, steps[0].1, steps[1].1, steps[2].1
+        );
+        run_grab_steps(&a, |action| match action {
+            GrabAction::Send(command) => self.send_command(command),
+            GrabAction::Wait(ms) => sleep_ms(ms),
+        });
 
         // 判定放在抬臂之后:夹爪闭合那一刻夹住不等于抬起来还在 —— 球在抬臂
         // 过程中滑落/被抖掉时,爪口会继续被夹到闭合角。闭合指令一直生效,
@@ -161,6 +175,11 @@ impl Arm {
     pub fn read_pulse(&mut self, servo_id: i32) -> Option<i32> {
         if !config::get().arm.grab_verify {
             return None;
+        }
+        // 测试桩:有预设应答就按先后回,没有则等同无硬件。
+        #[cfg(test)]
+        if let Some(pulse) = self.position_replies.pop_front() {
+            return Some(pulse);
         }
         // mock:无硬件,没有位置可读
         let port = self.port.as_mut()?;
@@ -208,7 +227,7 @@ impl Arm {
         self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
     }
 
-    /// 按指定时长张开夹爪（放球阶段配合 `#002PRAD!` 提前确认，不必等满 1000ms）。
+    /// 按指定时长张开夹爪（放球阶段配合 `#002PRAD!` 提前确认，不必等满行程）。
     pub fn release_timed(&mut self, time_ms: i32) {
         let a = config::get().arm;
         self.set_angle(2, a.id2_angle_open, time_ms);
@@ -344,6 +363,62 @@ pub(crate) fn angle_to_pulse(angle: f32) -> i32 {
         .clamp(a.pulse_min, a.pulse_max)
 }
 
+/// 抓取序列的三步,每步是要同时下发的指令和之后的等待(含运动本身):
+/// 手臂伸到最低并张开夹爪 → 合拢 → 抬起。三步的运动时长都是 `[arm] grab_move_time_ms`,
+/// 等待不短于它(见 [`grab_wait_ms`])。单独抽出来是为了能不起硬件、不真等就核对时序。
+fn grab_steps(a: &config::ArmConfig) -> [(Vec<String>, u64); 3] {
+    let time_ms = a.grab_move_time_ms;
+    let mv = |servo: i32, angle: f32| {
+        format_move_command(
+            servo,
+            angle_to_pulse(angle.clamp(0.0, a.angle_max)),
+            time_ms,
+        )
+    };
+    [
+        (
+            vec![
+                mv(0, a.servo0_grab),
+                mv(1, a.servo1_grab),
+                mv(2, a.id2_angle_open),
+            ],
+            grab_wait_ms(a, a.grab_settle_pre_close_ms),
+        ),
+        (
+            vec![mv(2, a.id2_angle_close)],
+            grab_wait_ms(a, a.grab_settle_close_ms),
+        ),
+        (
+            vec![mv(0, a.servo0_lift), mv(1, a.servo1_lift)],
+            grab_wait_ms(a, a.grab_settle_lift_ms),
+        ),
+    ]
+}
+
+/// 抓取序列逐步执行时的一个动作:发出一条舵机指令,或等一段时长。
+enum GrabAction<'a> {
+    Send(&'a str),
+    Wait(u64),
+}
+
+/// 按 [`grab_steps`] 依次执行:每一步的指令全部发出之后,才等它那一段。
+/// 单独抽出来是为了不起硬件、不真等就能核对“先发指令、后等待”的先后。
+fn run_grab_steps(a: &config::ArmConfig, mut action: impl FnMut(GrabAction<'_>)) {
+    for (commands, wait_ms) in grab_steps(a) {
+        for command in &commands {
+            action(GrabAction::Send(command));
+        }
+        action(GrabAction::Wait(wait_ms));
+    }
+}
+
+/// `grab()` 每一步之后的实际等待:配置的等待时长,但不短于运动时长 —— 手臂还没落到底
+/// 夹爪就开始合、夹爪还没夹稳手臂就抬,都是等待比运动短造成的。有这条兜底,只调
+/// `grab_move_time_ms` 也不必同步改三个等待。
+pub(crate) fn grab_wait_ms(a: &config::ArmConfig, settle_ms: u64) -> u64 {
+    settle_ms.max(a.grab_move_time_ms.max(0) as u64)
+}
+
 fn sleep_ms(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
 }
@@ -351,8 +426,8 @@ fn sleep_ms(ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        angle_to_pulse, claw_verdict_from_pulse, format_move_command, parse_position_reply,
-        pulse_to_angle, GrabVerdict,
+        angle_to_pulse, claw_verdict_from_pulse, format_move_command, grab_steps, grab_wait_ms,
+        parse_position_reply, pulse_to_angle, run_grab_steps, GrabAction, GrabVerdict,
     };
     use crate::config;
 
@@ -426,5 +501,86 @@ mod tests {
         );
         // 读不到位置:无法判定,交给调用方按"夹住"保持旧行为。
         assert_eq!(claw_verdict_from_pulse(None, &cfg), GrabVerdict::Unknown);
+    }
+
+    /// 抓取时序:三步各自同时下发的指令和之后的等待。运动时长是唯一旋钮,
+    /// 等待不短于运动 —— 手臂还没落到底夹爪就开始合、夹爪还没夹稳手臂就抬都不行。
+    #[test]
+    fn grab_steps_follow_the_move_time_and_never_wait_less() {
+        let a = config::Config::default().arm;
+        let steps = grab_steps(&a);
+        let mv = |servo: i32, angle: f32| {
+            format_move_command(servo, angle_to_pulse(angle), a.grab_move_time_ms)
+        };
+        assert_eq!(
+            steps[0].0,
+            vec![
+                mv(0, a.servo0_grab),
+                mv(1, a.servo1_grab),
+                mv(2, a.id2_angle_open)
+            ],
+            "下爪:手臂两轴落到最低位,同时张开夹爪"
+        );
+        assert_eq!(steps[1].0, vec![mv(2, a.id2_angle_close)], "合拢:只动夹爪");
+        assert_eq!(
+            steps[2].0,
+            vec![mv(0, a.servo0_lift), mv(1, a.servo1_lift)],
+            "抬起:只动手臂两轴,夹爪保持夹紧"
+        );
+        let waits: Vec<u64> = steps.iter().map(|step| step.1).collect();
+        assert_eq!(
+            waits,
+            vec![
+                a.grab_settle_pre_close_ms,
+                a.grab_settle_close_ms,
+                a.grab_settle_lift_ms
+            ],
+            "等待够长时按配置等"
+        );
+
+        // 运动调得比等待还长:等待跟着拉长,绝不会在动作走完之前发下一步。
+        let mut slow = a;
+        slow.grab_move_time_ms = 1200;
+        let steps = grab_steps(&slow);
+        let waits: Vec<u64> = steps.iter().map(|step| step.1).collect();
+        assert_eq!(waits, vec![1200; 3], "实得 {waits:?}");
+        assert!(steps
+            .iter()
+            .all(|(cmds, _)| cmds.iter().all(|c| c.ends_with("T1200!"))));
+
+        // 时长填了负数:按配置等,不 panic。
+        let mut broken = a;
+        broken.grab_move_time_ms = -1;
+        assert_eq!(grab_wait_ms(&broken, 300), 300);
+    }
+
+    /// 整条序列的先后:每一步的指令全部发出之后才等它那一段,三段等完才算完。
+    #[test]
+    fn grab_sends_each_step_then_waits_for_it() {
+        let a = config::Config::default().arm;
+        let mut events = Vec::new();
+        run_grab_steps(&a, |action| {
+            events.push(match action {
+                GrabAction::Send(command) => format!("send {command}"),
+                GrabAction::Wait(ms) => format!("wait {ms}"),
+            })
+        });
+        let mv = |servo: i32, angle: f32| {
+            format_move_command(servo, angle_to_pulse(angle), a.grab_move_time_ms)
+        };
+        assert_eq!(
+            events,
+            vec![
+                format!("send {}", mv(0, a.servo0_grab)),
+                format!("send {}", mv(1, a.servo1_grab)),
+                format!("send {}", mv(2, a.id2_angle_open)),
+                format!("wait {}", a.grab_settle_pre_close_ms),
+                format!("send {}", mv(2, a.id2_angle_close)),
+                format!("wait {}", a.grab_settle_close_ms),
+                format!("send {}", mv(0, a.servo0_lift)),
+                format!("send {}", mv(1, a.servo1_lift)),
+                format!("wait {}", a.grab_settle_lift_ms),
+            ]
+        );
     }
 }
