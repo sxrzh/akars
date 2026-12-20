@@ -7,12 +7,19 @@ use std::time::{Duration, Instant};
 // 舵机角度实测标定。整条抓取序列就四组姿势,对照着改:
 //
 //   姿势              舵机0   舵机1   舵机2(爪)
-//   待抓/归位          READY   READY   OPEN       grab_pos()
+//   待抓/归位          READY   READY   CLOSE      tuck_pos()(追球待命、放完球后)
+//   张爪归位(松球)     READY   READY   OPEN       grab_pos()
 //   伸到最低           GRAB    GRAB    OPEN       grab() 第 1 步
 //   夹住(仍在最低位)   GRAB    GRAB    CLOSE      grab() 第 2 步
 //   抬起/持球找桶      LIFT    LIFT    CLOSE      grab() 第 3 步,一直保持到桶口才 release()
 //
 // 注意"抬"几乎全是舵机1 干的(READY 185 → LIFT),舵机0 只是从 GRAB 回到 LIFT 位。
+//
+// 追球待命时夹爪是**合拢**的:启动走 `tuck_pos()`,空合之后不再开爪,放完球回待抓位后也会合爪
+// (免得旋转时勾到桶沿;松球没确认成功时例外,保持张开)。抓取序列一开始(`plan_grab_distance`)
+// 还会再合一次,所以每次下爪夹爪都是合拢着随手臂下沉、在这 1s 行程里才张开(`grab()` 同时下发
+// 三路指令)。张开的爪子下沉时更宽,球稍有偏差就先被爪尖碰乱;现场反馈张开着下沉的两种情况
+// (第一颗球、空合重抓)失败率高于后面的球,所以统一成合拢待命。
 pub(crate) const ID2_ANGLE_OPEN: f32 = 140.0;
 pub(crate) const ID2_ANGLE_CLOSE: f32 = 90.0;
 pub(crate) const ANGLE_MAX: f32 = 270.0;

@@ -28,12 +28,13 @@ use crate::motor::MotorConfig;
 use crate::robot::{
     AREA_FILTER_ALPHA, BACKWARD_SPEED, BRAKE_TRAVEL_MARGIN, CENTER_MARGIN, CHASE_FAR_AREA,
     CHASE_MID_AREA, CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR, CORRECT_SETTLE_MS,
-    CRAWL_SPEED, GRAB_AREA, GRAB_AREA_MAX, GRAB_BACKOFF_MS, GRAB_CLOSE_MS, GRAB_CONFIRM_MS,
-    GRAB_HOME_MS, GRAB_HYSTERESIS_FRAC, GRAB_RELEASE_MS, GRAB_TURN_COUNT, GRAB_TURN_GAP_MS,
-    GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES,
-    MARGIN_PROXIMITY_GAIN, PRE_GRAB_CLAW_CYCLES, PRE_GRAB_CLAW_HOLD_MS, PROXIMITY_DAMP_MIN,
-    REFERENCE_FRAME_WIDTH, SEARCH_LAP_MAX_MS, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS,
-    TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
+    CRAWL_SPEED, GRAB_ADJUST_MS, GRAB_AREA, GRAB_AREA_MAX, GRAB_AREA_TOL, GRAB_BACKOFF_MS,
+    GRAB_CLOSE_MS, GRAB_CONFIRM_MS, GRAB_HOME_MS, GRAB_HYSTERESIS_FRAC, GRAB_RELEASE_MS,
+    GRAB_TURN_COUNT, GRAB_TURN_GAP_MS, GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX,
+    LOST_GRACE_FRAMES, MARGIN_PROXIMITY_GAIN, PRE_GRAB_CLAW_CYCLES, PRE_GRAB_CLAW_HOLD_MS,
+    PROXIMITY_DAMP_MIN, REFERENCE_FRAME_WIDTH, SEARCH_LAP_MAX_MS, TURN_INPLACE_AREA,
+    TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
+    TURN_PULSE_SPEED_DIFF,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -149,11 +150,17 @@ pub enum GrabTurnDirection {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GrabConfig {
-    /// “够近可抓”的面积阈值。
+    /// 下爪时球应有的面积比(爪子正好夹在球心时,车停稳后量到的值)。追球时它同时是
+    /// 刹车线;车滑行停稳后,程序按实测面积比把距离收回它的附近(见 `grab_area_tol`)。
     pub grab_area: f32,
-    /// “太近了、先后退”的面积阈值,须大于 grab_area;相等时每次抓取起手都会
-    /// 先退再复判(退到带内才盲转),实际抓取距离由复判而不是盲退时长决定。
+    /// “贴脸了”的面积阈值:追球中面积比一到这条线就先直线慢退,须大于 grab_area。
+    /// 下爪距离不由它决定 —— 那是停稳后按 `grab_area` 精调出来的。
     pub grab_area_max: f32,
+    /// 下爪带的容差:车停稳后面积比落在 `grab_area × (1 ± 此值)` 之内才下爪,
+    /// 偏大(太近)短退、偏小(太远)短进。10% 约等于距离上 ±5%。
+    pub grab_area_tol: f32,
+    /// 下爪前精调第一段脉冲的时长(毫秒);之后按上一段实际走了多远自动定步长。
+    pub grab_adjust_ms: u64,
     /// 抓取前盲转微调的次数(补偿爪子偏心)。
     pub grab_turn_count: i32,
     /// 抓取前盲转微调的速度。
@@ -192,6 +199,8 @@ impl Default for GrabConfig {
         Self {
             grab_area: GRAB_AREA,
             grab_area_max: GRAB_AREA_MAX,
+            grab_area_tol: GRAB_AREA_TOL,
+            grab_adjust_ms: GRAB_ADJUST_MS,
             grab_turn_count: GRAB_TURN_COUNT,
             grab_turn_speed: GRAB_TURN_SPEED,
             grab_turn_direction: GrabTurnDirection::default(),

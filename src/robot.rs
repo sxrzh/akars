@@ -46,10 +46,13 @@ enum GrabPhase {
         until: Instant,
         closing: bool,
     },
-    /// 太近:先后退一点再抓,免得把球顶飞。脉冲按墙钟定时一次跑完
-    /// (见 `backoff_pulse`),结束立即刹车。
+    /// 太近(停稳后量到的面积比高于下爪带):直线后退一小段再量。脉冲按墙钟定时
+    /// 一次跑完(见 `adjust_pulse`),结束立即刹车。球贴脸(框被画面底边切掉一大截)时
+    /// 也是从这里用整段 `grab_backoff_ms` 退开。
     Backoff,
-    /// 后退脉冲后的静止观测窗:车已停住,等 EMA 吃进几帧新读数再复判距离。
+    /// 太远(面积比低于下爪带):直线前进一小段再量。
+    Creep,
+    /// 精调脉冲后的静止观测窗:车已停住,等 EMA 吃进几帧新读数再复判距离。
     /// 这一段不动,所以帧节奏不会变成位移。
     BackoffSettle {
         until: Instant,
@@ -351,8 +354,12 @@ struct RobotState {
     backoff_retries: u32,
     // 本次 BackoffSettle 刹停后丢弃的初始惯性滞后帧数。
     backoff_discarded: u8,
-    // 本次 BackoffSettle 观测窗内采集到的有效新鲜球帧数。
     backoff_observed: u8,
+    // 下爪前精调(`Backoff`/`Creep`):下一段脉冲的时长、上一段脉冲前的面积比、
+    // 实测的“每毫秒走多远”(距离 ∝ 1/√面积;0 = 还没测到)。
+    adjust_ms: u64,
+    adjust_area_before: f32,
+    adjust_gain: f32,
     // 最近一帧球框底边是否已贴出画面(球出镜头)。裁切区里面积读数不可信,
     // Backoff 复判把它当独立的"仍然太近"信号用。
     ball_clipped: bool,
@@ -392,6 +399,9 @@ impl Default for RobotState {
             backoff_retries: 0,
             backoff_discarded: 0,
             backoff_observed: 0,
+            adjust_ms: 0,
+            adjust_area_before: 0.0,
+            adjust_gain: 0.0,
             ball_clipped: false,
             miss_count: 0,
             steer_phase: SteerPhase::Straight,
@@ -552,9 +562,17 @@ const APPROACH_BRAKE_EMA_RATE: f32 = 0.020;
 // 后退脉冲后静止观测窗的最长兜底时长(ms):正常等满 BACKOFF_SETTLE_MS 即复判,
 // 若因刹车瞬间模糊一帧未看到球则多等到此上限,避免拿 ema=0 误判球丢。
 const BACKOFF_SETTLE_MAX_MS: u64 = 600;
-// Backoff 退完后允许进入盲转抓球的最低面积比(相对 grab_area):
-// 与滞回下沿(0.90)对齐,既避免极窄带下因微差无限 Abort 重撞,又避免退太远够不着球导致抓空。
-const BACKOFF_MIN_GRAB_RATIO: f32 = 0.90;
+// ── 下爪前精调:停稳后把距离收到 grab_area 附近 ──────────────────────────
+// grab_area 是车还在走时的刹车线,刹住时车已经滑进了好几厘米;下爪那一刻球离车多远,只由
+// 停稳之后量到的面积比说了算。落在 grab_area × (1 ± 容差) 之内才下爪:偏大(太近,爪子会
+// 落到球心前方、只夹住球的前半截)就短退,偏小(太远)就短进,退/进完停稳再量。
+/// 下爪带的容差(相对 grab_area 的比例)。10% ≈ 距离上 ±5%。
+pub(crate) const GRAB_AREA_TOL: f32 = 0.10;
+/// 精调第一段脉冲的时长(ms)。之后按上一段实测“每毫秒走多远”和还差的路程来定,
+/// 夹在 [`GRAB_ADJUST_MIN_MS`] 与 [`GRAB_ADJUST_MAX_MS`] 之间;上一段没动就加倍。
+pub(crate) const GRAB_ADJUST_MS: u64 = 120;
+const GRAB_ADJUST_MIN_MS: u64 = 40;
+const GRAB_ADJUST_MAX_MS: u64 = 600;
 // 相机俯角偏低时,球在到达 grab_area 之前底边就可能先贴出画面(实测 0.31 即触底而 grab_area=0.39):
 // 贴底且面积已达 grab_area * 此比例时直接进抓取门控,不再踢进 Backoff 陷入前后死循环。
 const CLIPPED_ENGAGE_RATIO: f32 = 0.70;
@@ -663,8 +681,10 @@ pub fn run_tennis_hunter(
     );
     let mut input_buffer = vec![0u8; input_len];
 
-    arm.grab_pos();
-    startup_claw_cycles(&mut arm);
+    // 启动就合拢夹爪:和放完球回到待抓位时的姿态一致(见 bucket.rs 的 DepositLift)。这样第一颗球
+    // 下爪前夹爪也是合拢的 —— 爪尖先落到球上、随手臂下沉才向两边张开;张开的爪子下沉时更宽,
+    // 球稍有偏差就先被爪尖碰乱。空合重抓同理(见 `finish_grab`、`plan_grab_distance`)。
+    standby_pose(&mut arm);
 
     // 一直跑到收到 SIGINT/SIGTERM 为止:调用方传入的帧数上限不再生效。
     while !stop_requested() {
@@ -1106,6 +1126,7 @@ fn handle_detections(
     robot.ball_cx = ball_cx;
 
     let clipped = ball_bottom_clipped(best, image_h);
+    robot.ball_clipped = clipped;
     let y2 = best.bbox.y + best.bbox.h / 2.0;
     eprintln!(
         "[detect] area={area_ratio:.3} ema={:.3} cx={ball_cx} box=({:.0}x{:.0},y2={y2:.0}) conf={:.3} engaged={} centered={centered} clipped={clipped}",
@@ -1122,13 +1143,13 @@ fn handle_detections(
             if elapsed >= Duration::from_millis(GRAB_ALIGN_TIMEOUT_MS) {
                 if offset.abs() <= relaxed_margin {
                     eprintln!(
-                        "[grab] align timeout after {}ms with near-center ball (offset={offset} <= {relaxed_margin}, ema={:.3}) -> proceed to grab",
+                        "[grab] align timeout after {}ms with near-center ball (offset={offset} <= {relaxed_margin}, ema={:.3}) -> set the distance for the claw",
                         GRAB_ALIGN_TIMEOUT_MS, robot.gate.ema
                     );
                     robot.status = RobotStatus::GrabTennis;
                     robot.steer_phase = SteerPhase::Straight;
                     motor.brake();
-                    start_grab(robot, robot.gate.ema, now, arm);
+                    start_grab(robot, area_ratio, now, arm);
                     return Some(offset);
                 } else if clipped {
                     eprintln!(
@@ -1227,6 +1248,8 @@ fn handle_detections(
     // 确认驻留:时间窗到点才交接抓取状态机,单帧抖动由 EMA+滞回吸收,
     // 不再像旧硬计数那样被一帧清零。驻留期间主动刹车:CMD_STOP 会滑行,
     // 过冲随入停速度和地面摩擦漂,是"同阈值距离却飘"的主项之一。
+    // 交给 `start_grab` 的是这一帧的原始面积,不是 EMA:驻留期间车一直在刹车,停稳后的原始
+    // 面积就是当前距离;EMA 还拖着刹车前的读数,会把"其实已经太近"量小。
     let fired = robot.gate.step(centered, &cfg, now);
     if robot.gate.engaged && centered {
         robot.status = RobotStatus::GrabTennis;
@@ -1234,7 +1257,7 @@ fn handle_detections(
         robot.chase_stall.reset();
         motor.brake();
         if fired {
-            start_grab(robot, robot.gate.ema, now, arm);
+            start_grab(robot, area_ratio, now, arm);
         }
         return Some(offset);
     }
@@ -1677,19 +1700,85 @@ fn approach_speed(area_ratio: f32) -> i32 {
 /// 就会一段接一段无限退。
 const BACKOFF_SETTLE_MS: u64 = 200;
 
-/// 一段后退脉冲:墙钟定时跑满 `grab_backoff_ms`,结束立即刹车。
+/// 一段精调脉冲:墙钟定时跑满 `ms` 后立即刹车。`dir` 为 -1 直线后退(速度
+/// `backward_speed`),为 1 直线前进(速度 `chase_speed_near`)。
 ///
 /// 旧实现由逐帧状态机推进(每帧发一次后退、下一帧才判断到期),而 ESP32 锁存
 /// 目标速度 —— 帧一卡轮子就跟着多转一段,"偶尔大幅后退"就是这么来的。
-fn backoff_pulse(motor: &mut Motor) {
-    let speed = -config::get().chassis.backward_speed;
-    drive_for(motor, speed, speed, config::get().grab.grab_backoff_ms);
+fn adjust_pulse(motor: &mut Motor, dir: i32, ms: u64) {
+    let chassis = &config::get().chassis;
+    let speed = if dir < 0 {
+        chassis.backward_speed
+    } else {
+        chassis.chase_speed_near
+    };
+    drive_for(motor, dir * speed, dir * speed, ms.max(1));
     motor.brake();
+}
+
+/// 精调脉冲跑完:清空门控与裁切标志,保证观测窗只采集车停稳后的新鲜帧。
+fn begin_settle(robot: &mut RobotState) {
+    robot.gate.reset();
+    robot.ball_clipped = false;
+    robot.backoff_discarded = 0;
+    robot.backoff_observed = 0;
+    let settled_at = Instant::now();
+    robot.grab_phase = GrabPhase::BackoffSettle {
+        until: settled_at + Duration::from_millis(BACKOFF_SETTLE_MS),
+        max_until: settled_at + Duration::from_millis(BACKOFF_SETTLE_MAX_MS),
+    };
+}
+
+/// 距离代理:球越远面积比越小,距离 ∝ 1/√面积。
+fn dist_proxy(area: f32) -> f32 {
+    1.0 / area.max(1e-4).sqrt()
+}
+
+/// 下爪带:车停稳后球的面积比落在 `grab_area × (1 ± grab_area_tol)` 之内才下爪。
+fn grab_band(cfg: &config::Config) -> (f32, f32) {
+    let tol = cfg.grab.grab_area_tol.clamp(0.0, 0.5);
+    (
+        cfg.grab.grab_area * (1.0 - tol),
+        cfg.grab.grab_area * (1.0 + tol),
+    )
+}
+
+/// 车已停稳、量到面积比 `area`:离下爪带还差什么。
+fn adjust_dir(area: f32, clipped: bool, cfg: &config::Config) -> Option<i32> {
+    let (lo, hi) = grab_band(cfg);
+    if area <= 0.0 || (lo..=hi).contains(&area) {
+        return None;
+    }
+    // 球底被画面底边切掉时框变小、面积比失真:面积低于下爪带还被切,不是"太远",
+    // 恰恰是贴得太近 —— 一律按太近退。
+    Some(if area > hi || clipped { -1 } else { 1 })
+}
+
+/// 下一段精调脉冲走多久:上一段实测"每毫秒走多远"(距离代理的变化 ÷ 脉冲时长),按到带中心
+/// 还差的路程定;上一段没动(静摩擦没过去)就把时长加倍。
+fn plan_next_adjust(robot: &mut RobotState, cfg: &config::Config) {
+    let before = dist_proxy(robot.adjust_area_before);
+    let now = dist_proxy(robot.gate.ema);
+    let travelled = (now - before).abs();
+    if robot.adjust_ms > 0 && travelled >= 0.02 * before {
+        robot.adjust_gain = travelled / robot.adjust_ms as f32;
+    }
+    let need = (dist_proxy(cfg.grab.grab_area) - now).abs();
+    robot.adjust_ms = if robot.adjust_gain > 0.0 {
+        (need / robot.adjust_gain).round() as u64
+    } else {
+        robot.adjust_ms.saturating_mul(2)
+    }
+    .clamp(GRAB_ADJUST_MIN_MS, GRAB_ADJUST_MAX_MS);
+    robot.adjust_area_before = robot.gate.ema;
 }
 
 /// 直接进入一段后退脉冲(球底出镜头时的贴脸脱离路径;内部重置门控,把
 /// 这轮当全新的"太近"处理)。分段节奏与 start_grab 的太近分支一致。
 fn begin_backoff(robot: &mut RobotState) {
+    robot.adjust_area_before = robot.gate.ema;
+    robot.adjust_ms = config::get().grab.grab_backoff_ms.max(GRAB_ADJUST_MIN_MS);
+    robot.adjust_gain = 0.0;
     robot.gate.reset();
     robot.backoff_retries = 0;
     robot.backoff_discarded = 0;
@@ -1742,34 +1831,74 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32, now: Instant, arm: &mut A
         return;
     }
 
-    if area_ratio >= cfg.grab.grab_area_max {
-        eprintln!("[grab] too close, backing up first");
-        robot.grab_phase = GrabPhase::Backoff;
+    plan_grab_distance(robot, area_ratio, arm);
+}
+
+/// 车已停稳、这一帧量到面积比 `area`:在下爪带里就直接盲转下爪;太近/太远先精调。
+/// 停稳后的原始面积比就是"球离爪子多远",它对了,爪子才落在球心而不是球的前/后半截。
+///
+/// 抓取序列一开始就让夹爪合拢:合拢要约 1s,距离微调加盲转差不多就是这段时间。待命时张着的
+/// 爪子(放球没确认松开、网页端点了“预备”)从这里起也和放完球回来一样 —— 下爪时合拢着随手臂
+/// 下沉、在行程里才张开。已经合拢的(启动、放完球、空合之后)这条指令不产生动作。
+fn plan_grab_distance(robot: &mut RobotState, area: f32, arm: &mut Arm) {
+    arm.close_claw();
+    let cfg = config::get();
+    let (lo, hi) = grab_band(&cfg);
+    // 球贴脸(面积低于下爪带还被切):用整段 grab_backoff_ms 先退开。其余情况用短脉冲微调。
+    let rammed = robot.ball_clipped && area < lo;
+    robot.adjust_ms = if rammed {
+        cfg.grab.grab_backoff_ms.max(GRAB_ADJUST_MIN_MS)
     } else {
-        robot.grab_phase = GrabPhase::Turn;
+        cfg.grab.grab_adjust_ms.max(GRAB_ADJUST_MIN_MS)
+    };
+    robot.adjust_gain = 0.0;
+    robot.adjust_area_before = area;
+    robot.grab_phase = GrabPhase::Turn;
+    let Some(dir) = adjust_dir(area, robot.ball_clipped, &cfg) else {
+        return;
+    };
+    // 单帧框抖动有一两个百分点:刚出带边不到 2% 不折腾,免得为噪声白走一段。
+    if (lo * 0.98..=hi * 1.02).contains(&area) {
+        return;
     }
+    let (what, how) = if dir < 0 {
+        ("too close", "back off")
+    } else {
+        ("too far", "creep forward")
+    };
+    eprintln!(
+        "[grab] {what} for the claw (area={area:.3}, want {lo:.3}..={hi:.3}) -> {how} {}ms",
+        robot.adjust_ms
+    );
+    robot.grab_phase = if dir < 0 {
+        GrabPhase::Backoff
+    } else {
+        GrabPhase::Creep
+    };
 }
 
 /// 抓取序列走完最后一格之后的去向。
 ///
-/// `verdict` 是抬臂结束时读回的夹爪判定:`Missed`(空合)时球根本不在爪上,
-/// 无论 `bucket_mode` 都不能往下走 —— 去追桶就是抱着空爪跑一圈,
-/// 所以直接走开爪归位的收尾,回追球重新逼近。
+/// `verdict` 是抬臂结束时读回的夹爪判定:`Missed`(空合)时球根本不在爪上,不能往下走 ——
+/// 去追桶就是抱着空爪跑一圈。空合之后爪子已经合拢、手臂已在待抓位(抬臂结束),没有东西要松、
+/// 也没有位要归:不进桶流程,也不走松爪收尾,直接回追球重新逼近,和放完球回来的球同一条路径。
 ///
-/// `bucket_mode` 为真且夹到了球:球已在手上,不进放开的三段收尾,而是直接转入
-/// “追蓝桶 → 放进桶”流程(`robot.bucket.start()`),由主循环的 `bucket.is_active()`
-/// 分支接管。为假(旧行为):回初始位置 → 原地松爪 → 继续追球。
+/// 夹到了球(`Held`,或读不到角度的 `Unknown`)且 `bucket_mode`:球在手上,不进放开的收尾,
+/// 而是直接转入“追蓝桶 → 放进桶”流程(`robot.bucket.start()`),由主循环的
+/// `bucket.is_active()` 分支接管。`bucket_mode` 为假(旧行为):回初始位置 → 原地松爪 →
+/// 合爪 → 继续追球。
 ///
 /// 单独抽出来是因为 `arm.grab()` 阻塞约 3.7s(`arm.rs:62-75`),想验证这一段就得绕开它。
 fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict: GrabVerdict) {
     if matches!(verdict, GrabVerdict::Missed { .. }) {
-        // 空合:开爪归位后回追球,重新走一轮 追球 → 抓球,不进桶流程。
-        eprintln!("[grab] empty claw -> reopen, resume chase instead of the next stage");
+        // 空合:爪子里没有球,本来就已经合拢在待抓位 —— 不必再开爪归位,直接回追球重新走一轮
+        // 追球 → 抓球,不进桶流程。夹爪保持合拢,下一次下爪和放完球之后的球是同一条路径。
+        eprintln!("[grab] empty claw -> resume chase (claw stays closed), not the next stage");
+        robot.grab_phase = GrabPhase::Idle;
+        robot.status = RobotStatus::ChaseTennis;
         robot.gate.reset();
+        robot.miss_count = 0;
         robot.steer_phase = SteerPhase::Straight;
-        robot.grab_phase = GrabPhase::Closing {
-            until: now + Duration::from_millis(config::get().grab.grab_close_ms),
-        };
         return;
     }
     if bucket_mode {
@@ -1788,31 +1917,40 @@ fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict:
     };
 }
 
-/// Backoff 到期的复判结果。旧行为是"盲退固定时长就直接盲转",退没退到位
-/// 全看电池/地面;现在用抓取序列期间持续观测的 ema 重新量一次再分支。
+/// 停稳复判的结论。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackoffNext {
-    /// 仍然太近(面积达上限或球底仍出镜头)且重试未封顶:再退一段。
+    /// 仍然太近:再退一段。
     ReBackoff,
-    /// 落在可抓带内:进盲转。
+    /// 退过头了:再进一段。
+    Advance,
+    /// 落在下爪带内:进盲转。
     Turn,
-    /// 退过头/球丢了/封顶仍贴脸:取消本次抓取,回追球重新逼近。
+    /// 球丢了,或调满次数仍不在带内:取消本次抓取,回追球重新逼近。
     Abort,
 }
 
+/// 停稳后量到面积比 `area`,下一步:落在下爪带内就盲转下爪;太近再退、太远再进,
+/// 各最多 `GRAB_BACKOFF_RETRY_MAX` 次;调满了还不在带内,或球丢了,就取消这次抓取。
+///
+/// 球底被画面底边切掉时框变小、面积比失真:面积低于下爪带还被切,不是"太远",
+/// 恰恰是贴得太近 —— 一律按太近退。
 fn backoff_next(area: f32, clipped: bool, cfg: &config::Config, retries: u32) -> BackoffNext {
-    // 裁切区里面积被钉在饱和值附近不再变化,ema 可能远低于 grab_area_max;
-    // 所以"球底出镜头"单独就是"仍然太近",与面积判定取并。
-    let too_close = area >= cfg.grab.grab_area_max || clipped;
-    if too_close && retries < GRAB_BACKOFF_RETRY_MAX {
+    let Some(dir) = adjust_dir(area, clipped, cfg) else {
+        return if area <= 0.0 {
+            BackoffNext::Abort
+        } else {
+            BackoffNext::Turn
+        };
+    };
+    if retries >= GRAB_BACKOFF_RETRY_MAX {
+        // 调满了仍不在带内:盲转硬抓比放弃危险得多,回追球重新逼近。
+        return BackoffNext::Abort;
+    }
+    if dir < 0 {
         BackoffNext::ReBackoff
-    } else if too_close {
-        // 重试封顶仍贴脸:盲转硬抓比放弃危险得多,回追球重新平滑逼近。
-        BackoffNext::Abort
-    } else if area < cfg.grab.grab_area * BACKOFF_MIN_GRAB_RATIO {
-        BackoffNext::Abort
     } else {
-        BackoffNext::Turn
+        BackoffNext::Advance
     }
 }
 
@@ -1867,28 +2005,19 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
                 };
             } else {
                 eprintln!("[grab] pre-grab claw debug complete");
-                if robot.area_ratio >= cfg.grab.grab_area_max {
-                    eprintln!("[grab] too close, backing up first");
-                    robot.grab_phase = GrabPhase::Backoff;
-                } else {
-                    robot.grab_phase = GrabPhase::Turn;
-                }
+                plan_grab_distance(robot, robot.area_ratio, arm);
             }
         }
 
         GrabPhase::Backoff => {
-            // 后退脉冲必须按墙钟跑完:位移是硬输出,不能由帧节奏决定。
-            backoff_pulse(motor);
-            // 后退完成后清空门控与裁切标志,保证观测窗只采集车停稳后的新鲜帧。
-            robot.gate.reset();
-            robot.ball_clipped = false;
-            robot.backoff_discarded = 0;
-            robot.backoff_observed = 0;
-            let settled_at = Instant::now();
-            robot.grab_phase = GrabPhase::BackoffSettle {
-                until: settled_at + Duration::from_millis(BACKOFF_SETTLE_MS),
-                max_until: settled_at + Duration::from_millis(BACKOFF_SETTLE_MAX_MS),
-            };
+            // 脉冲必须按墙钟跑完:位移是硬输出,不能由帧节奏决定。
+            adjust_pulse(motor, -1, robot.adjust_ms);
+            begin_settle(robot);
+        }
+
+        GrabPhase::Creep => {
+            adjust_pulse(motor, 1, robot.adjust_ms);
+            begin_settle(robot);
         }
 
         GrabPhase::BackoffSettle { until, max_until } => {
@@ -1896,31 +2025,49 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
                 motor.brake();
                 return;
             }
-            // 车已静止:用这几帧观测到的 ema 复判距离。旧版这里直接进盲转,
-            // 盲退位移就是抓取距离的变量。
+            // 车已静止:用这几帧观测到的 ema 复判距离。
             motor.brake();
+            let (lo, hi) = grab_band(&cfg);
             match backoff_next(
                 robot.gate.ema,
                 robot.ball_clipped,
                 &cfg,
                 robot.backoff_retries,
             ) {
-                BackoffNext::ReBackoff => {
+                BackoffNext::ReBackoff | BackoffNext::Advance => {
                     robot.backoff_retries += 1;
+                    plan_next_adjust(robot, &cfg);
+                    // 和复判同一个方向判定:仍高于带(或球底仍被切)→ 退;退过头 → 进。
+                    let back = adjust_dir(robot.gate.ema, robot.ball_clipped, &cfg) != Some(1);
+                    let (what, how) = if back {
+                        ("still too close", "back off")
+                    } else {
+                        ("overshot, too far", "creep forward")
+                    };
                     eprintln!(
-                        "[grab] still too close (ema={:.3} clipped={}), backing up again {}/{}",
+                        "[grab] settled at {:.3} (want {lo:.3}..={hi:.3}): {what} -> {how} {}ms ({}/{})",
                         robot.gate.ema,
-                        robot.ball_clipped,
+                        robot.adjust_ms,
                         robot.backoff_retries,
                         GRAB_BACKOFF_RETRY_MAX
                     );
-                    robot.grab_phase = GrabPhase::Backoff;
+                    robot.grab_phase = if back {
+                        GrabPhase::Backoff
+                    } else {
+                        GrabPhase::Creep
+                    };
                 }
-                BackoffNext::Turn => robot.grab_phase = GrabPhase::Turn,
-                BackoffNext::Abort => {
-                    // 退过头、未再看到球、或封顶仍贴脸:别硬抓,回追球重新逼近。
+                BackoffNext::Turn => {
                     eprintln!(
-                        "[grab] backoff gave up (ema={:.3} clipped={}) -> re-approach",
+                        "[grab] settled at {:.3} (band {lo:.3}..={hi:.3}) -> grab",
+                        robot.gate.ema
+                    );
+                    robot.grab_phase = GrabPhase::Turn;
+                }
+                BackoffNext::Abort => {
+                    // 球丢了、或调满次数仍不在带内:别硬抓,回追球重新逼近。
+                    eprintln!(
+                        "[grab] distance adjust gave up (area={:.3}, clipped={}, band {lo:.3}..={hi:.3}) -> re-approach",
                         robot.gate.ema, robot.ball_clipped
                     );
                     robot.gate.reset();
@@ -1964,8 +2111,13 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             }
             // 爪子在上一步已经张开,这里是幂等重发,确保夹爪确实松开。
             arm.release();
+            // 至少等夹爪走完张开的行程再合拢,否则球还没松开就又被夹回去。
+            let home_ms = cfg
+                .grab
+                .grab_home_ms
+                .max(cfg.arm.grab_move_time_ms.max(0) as u64);
             robot.grab_phase = GrabPhase::Homing {
-                until: now + Duration::from_millis(cfg.grab.grab_home_ms),
+                until: now + Duration::from_millis(home_ms),
             };
         }
 
@@ -1973,6 +2125,8 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             if now < until {
                 return;
             }
+            // 松完合拢:下一次下爪从合拢的夹爪起,和放完球回来的球同一条路径。
+            arm.close_claw();
             eprintln!("[grab] ball released, resuming chase");
             robot.grab_phase = GrabPhase::Idle;
             robot.status = RobotStatus::ChaseTennis;
@@ -2057,10 +2211,20 @@ fn should_startup_claw_cycles(cfg: &config::ArmConfig) -> bool {
     cfg.startup_claw_cycles > 0
 }
 
+/// 进入追球主循环前的待命姿态:机械臂回待抓位、夹爪合拢。
+///
+/// 待命时夹爪必须合拢(见 `arm.rs` 开头):第一颗球下爪前夹爪的状态要和放完球回来的球一致。
+/// 启动开合(默认关闭)做完会自己合拢,不会把张开的爪子留给第一颗球。
+fn standby_pose(arm: &mut Arm) {
+    arm.tuck_pos();
+    startup_claw_cycles(arm);
+}
+
 /// 初始化完成后先将爪子(舵机2)开合几次再进入追球主循环。
 ///
 /// 每次开合先闭合到 `id2_angle_close`、等待 `startup_claw_hold_ms`,
-/// 再张开到 `id2_angle_open`、等待 `startup_claw_hold_ms`;最后停在张开待抓位。
+/// 再张开到 `id2_angle_open`、等待 `startup_claw_hold_ms`;全部做完后再合拢一次,
+/// 回到待命的合拢位(调用方先 `tuck_pos()` 了,开合不能把张开的爪子留给第一颗球)。
 /// 全程响应 SIGINT/SIGTERM,`startup_claw_cycles <= 0` 时跳过。
 pub fn startup_claw_cycles(arm: &mut Arm) {
     let cfg = config::get().arm;
@@ -2080,7 +2244,7 @@ pub fn startup_claw_cycles(arm: &mut Arm) {
         "[startup] claw open/close {cycles} time(s) (open={open_angle}°, close={close_angle}°, move={move_ms}ms, hold={}ms)",
         cfg.startup_claw_hold_ms
     );
-    // 先等 arm.grab_pos() 归位/张爪就绪后再开始第一次闭合。
+    // 先等 arm.tuck_pos() 归位就绪后再开始第一次闭合。
     if sleep_interruptible(hold) {
         eprintln!("[startup] claw cycles interrupted by signal");
         return;
@@ -2099,6 +2263,7 @@ pub fn startup_claw_cycles(arm: &mut Arm) {
             return;
         }
     }
+    arm.close_claw();
     eprintln!("[startup] claw cycles complete");
 }
 
@@ -2138,23 +2303,27 @@ fn sleep_us(us: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKOFF_DISCARD_FRAMES, BACKOFF_MIN_GRAB_RATIO, BACKOFF_SETTLE_MAX_MS, BackoffNext,
-        CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR, CLIPPED_ENGAGE_RATIO,
-        CORRECT_SETTLE_MS, ENGAGED_ALIGN_BOOST_PULSE_MS, ENGAGED_ALIGN_MIN_PULSE_MS,
-        GRAB_ALIGN_ESCALATE_MS, GRAB_ALIGN_TIMEOUT_MS, GRAB_AREA, GRAB_BACKOFF_RETRY_MAX,
-        GrabGate, GrabPhase, LANE_BREAK_PX, LapOutcome, NO_RECENT_CANDIDATE, RobotState,
-        RobotStatus, SEARCH_LAP_MAX_MS, SEARCH_LAP_MIN_MS, STALL_COOLDOWN_MS,
-        STALL_FRAMES_TRIGGER, STALL_KICK_MS, SearchLap, SteerPhase, TURN_INPLACE_AREA,
-        TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
-        TURN_PULSE_SPEED_DIFF, TurnStep, advance_grab, advance_steer_phase, approach_speed,
-        backoff_next, ball_area_ratio, ball_bottom_clipped, best_ball, blind_turn_plan,
-        blind_turn_sequence, brake_scale, confirm_weak_candidate, drive_for,
-        engaged_align_boosted, finish_grab, grab_turn_wheels, handle_detections,
-        proximity_center_margin, pulse_ms, relaxed_grab_margin, scaled_center_margin, scaled_px,
-        search_command, search_wheels, should_startup_claw_cycles, slow_turn_speed, start_grab,
-        steer_turn, straight_forward, turn_amplitude, turn_forward_bias, update_stall_kick,
+        BACKOFF_DISCARD_FRAMES, BACKOFF_SETTLE_MAX_MS, BackoffNext, CHASE_SPEED_FAR,
+        CHASE_SPEED_MID, CHASE_SPEED_NEAR, CLAW_SERVO_ID, CLIPPED_ENGAGE_RATIO,
+        CORRECT_SETTLE_MS,
+        ENGAGED_ALIGN_BOOST_PULSE_MS, ENGAGED_ALIGN_MIN_PULSE_MS, GRAB_ADJUST_MAX_MS,
+        GRAB_ADJUST_MIN_MS, GRAB_ADJUST_MS, GRAB_ALIGN_ESCALATE_MS, GRAB_ALIGN_TIMEOUT_MS,
+        GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GrabGate, GrabPhase, LANE_BREAK_PX, LapOutcome,
+        NO_RECENT_CANDIDATE, RobotState, RobotStatus, SEARCH_LAP_MAX_MS, SEARCH_LAP_MIN_MS,
+        STALL_COOLDOWN_MS, STALL_FRAMES_TRIGGER, STALL_KICK_MS, SearchLap, SteerPhase,
+        TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS,
+        TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF, TurnStep, adjust_dir, advance_grab,
+        advance_steer_phase, approach_speed, backoff_next, ball_area_ratio,
+        ball_bottom_clipped, begin_backoff, best_ball, blind_turn_plan, blind_turn_sequence,
+        brake_scale, confirm_weak_candidate, dist_proxy, drive_for, engaged_align_boosted,
+        finish_grab, grab_band, grab_turn_wheels, handle_detections, plan_grab_distance,
+        plan_next_adjust, proximity_center_margin, pulse_ms, relaxed_grab_margin,
+        scaled_center_margin, scaled_px, search_command, search_wheels,
+        should_startup_claw_cycles, slow_turn_speed, standby_pose, start_grab, steer_turn,
+        straight_forward,
+        turn_amplitude, turn_forward_bias, update_stall_kick,
     };
-    use crate::arm::{Arm, GrabVerdict};
+    use crate::arm::{Arm, GrabVerdict, angle_to_pulse, format_move_command};
     use crate::bucket::MotionStallKick;
     use crate::config::{self, GrabTurnDirection};
     use crate::detector::{Box2d, Detection};
@@ -2418,53 +2587,66 @@ mod tests {
         assert!(robot.bucket.is_active());
     }
 
-    /// 空合(夹爪一路闭合到位):球没夹住,即使开了桶流程也不能去追桶 ——
-    /// 得开爪归位后回追球,重新走一轮 追球 → 抓球。
+    /// 空合(夹爪一路闭合到位):球没夹住,不能去追桶,直接回追球重新走一轮。桶模式、非桶模式
+    /// 一视同仁:爪子里没有球、本来就合拢在待抓位,所以不走开爪归位的收尾 —— 下一次下爪仍从
+    /// 合拢起,和放完球回来的球同一条路径,也不再多等收尾三段。
     #[test]
     fn empty_claw_skips_the_bucket_and_rechases() {
-        let mut robot = RobotState {
-            status: RobotStatus::GrabTennis,
-            gate: GrabGate {
-                ema: 0.5,
-                engaged: true,
-                since: Some(Instant::now()),
-                ..GrabGate::default()
-            },
-            ..RobotState::default()
-        };
-        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
-        finish_grab(
-            &mut robot,
-            Instant::now(),
-            true,
-            GrabVerdict::Missed { pulse: 790 },
-        );
+        for bucket_mode in [true, false] {
+            let mut robot = RobotState {
+                status: RobotStatus::GrabTennis,
+                grab_phase: GrabPhase::Turn,
+                miss_count: 3,
+                steer_phase: SteerPhase::Settling {
+                    until: Instant::now(),
+                },
+                gate: GrabGate {
+                    ema: 0.5,
+                    engaged: true,
+                    since: Some(Instant::now()),
+                    ..GrabGate::default()
+                },
+                ..RobotState::default()
+            };
+            // 这条路径不碰 `arm`:爪子保持闭合,没有任何开爪指令可发。
+            finish_grab(
+                &mut robot,
+                Instant::now(),
+                bucket_mode,
+                GrabVerdict::Missed { pulse: 790 },
+            );
 
-        assert!(!robot.bucket.is_active(), "空合不能进桶流程");
-        assert!(
-            matches!(robot.grab_phase, GrabPhase::Closing { .. }),
-            "应走开爪归位的收尾"
-        );
-        assert!(!robot.gate.engaged && robot.gate.since.is_none(), "门控应复位");
-
-        // 收尾三段推完后必须回到追球,而不是停住。
-        for phase in [
-            GrabPhase::Closing {
-                until: Instant::now() - Duration::from_millis(1),
-            },
-            GrabPhase::Releasing {
-                until: Instant::now() - Duration::from_millis(1),
-            },
-            GrabPhase::Homing {
-                until: Instant::now() - Duration::from_millis(1),
-            },
-        ] {
-            robot.grab_phase = phase;
-            advance_grab(&mut robot, &mut motor, &mut arm, true);
+            assert!(!robot.bucket.is_active(), "空合不能进桶流程");
+            assert!(
+                matches!(robot.grab_phase, GrabPhase::Idle),
+                "bucket_mode={bucket_mode}: 直接回追球,不走松爪收尾"
+            );
+            assert!(matches!(robot.status, RobotStatus::ChaseTennis));
+            assert!(
+                !robot.gate.engaged && robot.gate.since.is_none(),
+                "门控应复位"
+            );
+            assert_eq!(robot.miss_count, 0);
+            assert!(matches!(robot.steer_phase, SteerPhase::Straight));
         }
-        assert!(matches!(robot.grab_phase, GrabPhase::Idle));
-        assert!(matches!(robot.status, RobotStatus::ChaseTennis));
-        assert!(!robot.bucket.is_active());
+    }
+
+    /// 非桶模式夹到球(或判定不了)才走松爪收尾:空合直达追球,不能把这条也短路掉。
+    #[test]
+    fn non_bucket_grab_still_releases_the_ball() {
+        for verdict in [GrabVerdict::Held { pulse: 1200 }, GrabVerdict::Unknown] {
+            let mut robot = RobotState {
+                status: RobotStatus::GrabTennis,
+                ..RobotState::default()
+            };
+            finish_grab(&mut robot, Instant::now(), false, verdict);
+            assert!(
+                matches!(robot.grab_phase, GrabPhase::Closing { .. }),
+                "{verdict:?}: 应进入松爪收尾,实得 {:?}",
+                robot.grab_phase
+            );
+            assert!(!robot.bucket.is_active());
+        }
     }
 
     /// 收尾三段走完必须回到追球状态 —— 否则抓一次就停机,不再抓下一个球。
@@ -2495,7 +2677,17 @@ mod tests {
             until: Instant::now() - Duration::from_millis(1),
         };
         advance_grab(&mut robot, &mut motor, &mut arm, false);
-        assert!(matches!(robot.grab_phase, GrabPhase::Homing { .. }));
+        let GrabPhase::Homing { until } = robot.grab_phase else {
+            panic!("期望 Homing,实得 {:?}", robot.grab_phase);
+        };
+        // 归位等待至少覆盖夹爪张开的行程:球还没松开就合拢会把它重新夹住。
+        let arm_cfg = config::Config::default().arm;
+        assert!(
+            until
+                >= Instant::now()
+                    + Duration::from_millis(arm_cfg.grab_move_time_ms.max(0) as u64 - 5),
+            "归位等待应不短于夹爪行程"
+        );
 
         robot.grab_phase = GrabPhase::Homing {
             until: Instant::now() - Duration::from_millis(1),
@@ -2506,6 +2698,13 @@ mod tests {
             matches!(robot.grab_phase, GrabPhase::Idle),
             "应回到空闲,准备抓下一个球"
         );
+        // 松完球合拢:下一次下爪从合拢的夹爪起,和放完球回来的球同一条路径。
+        let close = format_move_command(
+            CLAW_SERVO_ID,
+            angle_to_pulse(arm_cfg.id2_angle_close),
+            arm_cfg.grab_move_time_ms,
+        );
+        assert_eq!(arm.sent_commands().last(), Some(&close));
         assert!(
             matches!(robot.status, RobotStatus::ChaseTennis),
             "应恢复追球"
@@ -2517,18 +2716,18 @@ mod tests {
         );
     }
 
-    /// 后退脉冲一次调用跑满配置时长,然后进入静止观测窗 —— 退多少只由
-    /// `grab_backoff_ms` 决定。旧实现单次调用只驱动 0ms、停在 Backoff 等下一帧,
-    /// 帧一卡就多退一段(现场表现为"偶尔大幅后退")。
+    /// 精调脉冲一次调用跑满 `adjust_ms`,然后进入静止观测窗。旧实现单次调用只驱动 0ms、
+    /// 停在 Backoff 等下一帧,帧一卡就多退一段(现场表现为"偶尔大幅后退")。
     #[test]
-    fn backoff_pulse_runs_whole_duration_in_one_call() {
+    fn adjust_pulse_runs_whole_duration_in_one_call() {
         let cfg = config::Config::default();
+        let (mut motor, mut arm) = (Motor::mock_with_scale(100, 0), Arm::mock());
         let mut robot = RobotState {
             grab_phase: GrabPhase::Backoff,
             status: RobotStatus::GrabTennis,
+            adjust_ms: cfg.grab.grab_backoff_ms,
             ..RobotState::default()
         };
-        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
         let start = Instant::now();
         advance_grab(&mut robot, &mut motor, &mut arm, false);
         assert!(
@@ -2540,6 +2739,404 @@ mod tests {
             matches!(robot.grab_phase, GrabPhase::BackoffSettle { .. }),
             "退完先进观测窗,不该同一帧就去复判"
         );
+        let back = motor.effective_pwm(cfg.chassis.backward_speed);
+        assert_eq!(motor.last_pwm, Some((-back, -back)), "太近:两轮同速后退");
+
+        // 太远:两轮同速前进,时长同样一次跑满。
+        let mut robot = RobotState {
+            grab_phase: GrabPhase::Creep,
+            status: RobotStatus::GrabTennis,
+            adjust_ms: 90,
+            ..RobotState::default()
+        };
+        let start = Instant::now();
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(start.elapsed() >= Duration::from_millis(90));
+        let fwd = motor.effective_pwm(cfg.chassis.chase_speed_near);
+        assert_eq!(motor.last_pwm, Some((fwd, fwd)), "太远:两轮同速前进");
+        assert!(matches!(robot.grab_phase, GrabPhase::BackoffSettle { .. }));
+    }
+
+    /// 下爪带 = grab_area × (1 ± grab_area_tol)。车停稳后:带内直接下爪;太近退、太远进;
+    /// 球底被画面底边切掉时面积偏小,面积小不是“太远”而是贴得太近,照样退。
+    #[test]
+    fn grab_band_decides_back_or_forward() {
+        let mut cfg = gate_cfg(); // grab_area = 0.30
+        cfg.grab.grab_area_tol = 0.10;
+        let (lo, hi) = grab_band(&cfg);
+        assert!(
+            (lo - 0.27).abs() < 1e-5 && (hi - 0.33).abs() < 1e-5,
+            "实得 {lo}..={hi}"
+        );
+        assert_eq!(adjust_dir(0.30, false, &cfg), None, "带内");
+        assert_eq!(adjust_dir(0.27, false, &cfg), None, "贴着带边");
+        assert_eq!(adjust_dir(0.33, false, &cfg), None);
+        assert_eq!(adjust_dir(0.40, false, &cfg), Some(-1), "太近 → 退");
+        assert_eq!(adjust_dir(0.20, false, &cfg), Some(1), "太远 → 进");
+        assert_eq!(
+            adjust_dir(0.20, true, &cfg),
+            Some(-1),
+            "面积小但球底被切:是贴得太近,不是太远"
+        );
+        assert_eq!(
+            adjust_dir(0.30, true, &cfg),
+            None,
+            "下爪带内被切一点是常态(相机俯角低),照常下爪"
+        );
+        assert_eq!(adjust_dir(0.0, false, &cfg), None, "没看到球:没有方向可言");
+
+        cfg.grab.grab_area_tol = 2.0;
+        let (lo, hi) = grab_band(&cfg);
+        assert!(lo >= 0.0 && lo < 0.30 && hi > 0.30, "容差再大也夹在 0~50%");
+    }
+
+    /// 停稳复判:带内下爪;太近/太远各最多重试 GRAB_BACKOFF_RETRY_MAX 次,调满仍不在带内、
+    /// 或没看到球,就取消抓取回追球 —— 硬抓比放弃危险。
+    #[test]
+    fn backoff_next_decision_table() {
+        let cfg = gate_cfg(); // grab_area = 0.30,带 0.27..=0.33
+        assert_eq!(backoff_next(0.32, false, &cfg, 0), BackoffNext::Turn);
+        assert_eq!(
+            backoff_next(0.28, false, &cfg, GRAB_BACKOFF_RETRY_MAX),
+            BackoffNext::Turn
+        );
+        assert_eq!(
+            backoff_next(0.42, false, &cfg, 0),
+            BackoffNext::ReBackoff,
+            "太近 → 再退"
+        );
+        assert_eq!(
+            backoff_next(0.10, true, &cfg, 0),
+            BackoffNext::ReBackoff,
+            "贴脸(框被切小)→ 再退"
+        );
+        assert_eq!(
+            backoff_next(0.20, false, &cfg, 0),
+            BackoffNext::Advance,
+            "退过头 → 再进"
+        );
+        assert_eq!(
+            backoff_next(0.42, false, &cfg, GRAB_BACKOFF_RETRY_MAX),
+            BackoffNext::Abort,
+            "调满仍太近:回追球重新逼近,不盲抓"
+        );
+        assert_eq!(
+            backoff_next(0.10, true, &cfg, GRAB_BACKOFF_RETRY_MAX),
+            BackoffNext::Abort,
+            "调满仍贴脸也不得硬抓"
+        );
+        assert_eq!(
+            backoff_next(0.20, false, &cfg, GRAB_BACKOFF_RETRY_MAX),
+            BackoffNext::Abort,
+            "调满仍太远:够不着,回追球重新逼近"
+        );
+        assert_eq!(
+            backoff_next(0.0, false, &cfg, 0),
+            BackoffNext::Abort,
+            "没看到球(未观测)不得硬抓"
+        );
+    }
+
+    /// 车停稳、量到面积比之后:带内直接盲转下爪(不多花时间);太近用短脉冲退、太远用短脉冲进;
+    /// 球贴脸(面积低于下爪带还被切)才用整段 grab_backoff_ms 退开。
+    #[test]
+    fn start_grab_sets_the_distance_for_the_claw() {
+        let cfg = config::Config::default(); // grab_area = 0.40
+        let (lo, hi) = grab_band(&cfg);
+        let t0 = Instant::now();
+        let mut arm = Arm::mock();
+
+        let mut robot = RobotState::default();
+        start_grab(&mut robot, 0.40, t0, &mut arm);
+        assert!(matches!(robot.grab_phase, GrabPhase::Turn), "带内:直接下爪");
+        // 抓取序列一开始就合拢夹爪(已合拢则不产生动作):下爪时爪子随手臂下沉才张开。
+        let close = format_move_command(
+            CLAW_SERVO_ID,
+            angle_to_pulse(cfg.arm.id2_angle_close),
+            cfg.arm.grab_move_time_ms,
+        );
+        assert_eq!(arm.sent_commands().last(), Some(&close));
+
+        // 单帧抖动:刚出带边不到 2% 不折腾。
+        let mut robot = RobotState::default();
+        start_grab(&mut robot, hi * 1.01, t0, &mut arm);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Turn),
+            "贴着带边不白走一段"
+        );
+
+        let mut robot = RobotState::default();
+        start_grab(&mut robot, hi * 1.05, t0, &mut arm);
+        assert!(matches!(robot.grab_phase, GrabPhase::Backoff), "太近:先退");
+        assert_eq!(robot.adjust_ms, GRAB_ADJUST_MS, "用短脉冲微调,不是整段后退");
+        assert_eq!(robot.adjust_area_before, hi * 1.05);
+
+        let mut robot = RobotState::default();
+        start_grab(&mut robot, lo * 0.95, t0, &mut arm);
+        assert!(matches!(robot.grab_phase, GrabPhase::Creep), "太远:先进");
+        assert_eq!(robot.adjust_ms, GRAB_ADJUST_MS);
+
+        // 球贴脸:面积低于下爪带、球底被切 → 整段后退先退开。
+        let mut robot = RobotState {
+            ball_clipped: true,
+            ..RobotState::default()
+        };
+        plan_grab_distance(&mut robot, lo * 0.8, &mut arm);
+        assert!(matches!(robot.grab_phase, GrabPhase::Backoff));
+        assert_eq!(
+            robot.adjust_ms, cfg.grab.grab_backoff_ms,
+            "贴脸要用整段后退才退得开"
+        );
+
+        // 贴脸路径的起点(begin_backoff):同样用整段后退,并把当前读数留给步长估算。
+        let mut robot = RobotState {
+            gate: GrabGate {
+                ema: 0.22,
+                ..GrabGate::default()
+            },
+            ..RobotState::default()
+        };
+        begin_backoff(&mut robot);
+        assert!(matches!(robot.grab_phase, GrabPhase::Backoff));
+        assert_eq!(robot.adjust_ms, cfg.grab.grab_backoff_ms);
+        assert_eq!(robot.adjust_area_before, 0.22);
+        assert_eq!(robot.gate.ema, 0.0, "观测窗只采后退之后的新帧");
+    }
+
+    /// 启动待命姿态必须是合爪:第一颗球下爪前夹爪的状态要和放完球回来的球一致
+    /// (之前启动走 grab_pos(),第一颗球是张着爪子下沉的)。
+    #[test]
+    fn standby_pose_leaves_the_claw_closed() {
+        let cfg = config::Config::default().arm;
+        let mut arm = Arm::mock();
+        standby_pose(&mut arm);
+        let close = format_move_command(
+            CLAW_SERVO_ID,
+            angle_to_pulse(cfg.id2_angle_close),
+            cfg.grab_move_time_ms,
+        );
+        assert_eq!(
+            arm.sent_commands().last(),
+            Some(&close),
+            "待命时夹爪应合拢,实得 {:?}",
+            arm.sent_commands()
+        );
+    }
+
+    /// 下一段脉冲的时长按实测来:上一段 120ms 让面积比从 0.50 退到 0.44,距离 ∝ 1/√面积,
+    /// 由此算出每毫秒走多远,再按到 grab_area 还差的路程定下一段;上一段没动就加倍;
+    /// 夹在 [GRAB_ADJUST_MIN_MS, GRAB_ADJUST_MAX_MS]。
+    #[test]
+    fn next_adjust_pulse_sized_from_measured_travel() {
+        let cfg = config::Config::default(); // grab_area = 0.40
+        let mut robot = RobotState {
+            adjust_ms: GRAB_ADJUST_MS,
+            adjust_area_before: 0.50,
+            gate: GrabGate {
+                ema: 0.44,
+                ..GrabGate::default()
+            },
+            ..RobotState::default()
+        };
+        plan_next_adjust(&mut robot, &cfg);
+        let gain = (dist_proxy(0.44) - dist_proxy(0.50)) / GRAB_ADJUST_MS as f32;
+        let want = ((dist_proxy(0.40) - dist_proxy(0.44)) / gain).round() as u64;
+        assert_eq!(robot.adjust_ms, want, "按到带中心还差的路程定时长");
+        assert!((50..150).contains(&want), "实测值应在合理范围,实得 {want}");
+        assert_eq!(robot.adjust_area_before, 0.44, "下一段从这次的读数起算");
+
+        // 上一段没动(静摩擦没过去):加倍,方向不变。
+        let mut robot = RobotState {
+            adjust_ms: GRAB_ADJUST_MS,
+            adjust_area_before: 0.44,
+            gate: GrabGate {
+                ema: 0.445,
+                ..GrabGate::default()
+            },
+            ..RobotState::default()
+        };
+        plan_next_adjust(&mut robot, &cfg);
+        assert_eq!(robot.adjust_ms, GRAB_ADJUST_MS * 2, "没动就加倍");
+
+        // 差得远:封顶;差一点点:保底(太短的脉冲根本推不动车)。
+        let mut robot = RobotState {
+            adjust_ms: GRAB_ADJUST_MAX_MS,
+            adjust_area_before: 0.90,
+            gate: GrabGate {
+                ema: 0.85,
+                ..GrabGate::default()
+            },
+            ..RobotState::default()
+        };
+        plan_next_adjust(&mut robot, &cfg);
+        assert_eq!(robot.adjust_ms, GRAB_ADJUST_MAX_MS, "封顶");
+        let mut robot = RobotState {
+            adjust_ms: GRAB_ADJUST_MIN_MS,
+            adjust_area_before: 0.52,
+            gate: GrabGate {
+                ema: 0.402,
+                ..GrabGate::default()
+            },
+            ..RobotState::default()
+        };
+        plan_next_adjust(&mut robot, &cfg);
+        assert_eq!(robot.adjust_ms, GRAB_ADJUST_MIN_MS, "保底");
+    }
+
+    /// 观测窗到期后的走向:仍太近 → 再退(步长已按实测更新);退过头 → 再进;
+    /// 调满仍不在带内 / 没看到球 → 取消抓取回追球;带内 → 盲转。
+    #[test]
+    fn settle_rejudges_with_fresh_frames_and_replans() {
+        // 缺省 grab_area = 0.40,下爪带 0.36..=0.44。
+        let (mut motor, mut arm) = (Motor::mock_with_scale(100, 0), Arm::mock());
+        let settled = |ema, retries, observed| RobotState {
+            grab_phase: GrabPhase::BackoffSettle {
+                until: Instant::now() - Duration::from_millis(1),
+                max_until: Instant::now() - Duration::from_millis(1),
+            },
+            status: RobotStatus::GrabTennis,
+            gate: GrabGate {
+                ema,
+                ..GrabGate::default()
+            },
+            backoff_retries: retries,
+            backoff_observed: observed,
+            adjust_ms: GRAB_ADJUST_MS,
+            adjust_area_before: 0.52,
+            ..RobotState::default()
+        };
+
+        let mut still_close = settled(0.46, 1, 3);
+        advance_grab(&mut still_close, &mut motor, &mut arm, false);
+        assert!(
+            matches!(still_close.grab_phase, GrabPhase::Backoff),
+            "仍太近:再退"
+        );
+        assert_eq!(still_close.backoff_retries, 2);
+        assert_ne!(
+            still_close.adjust_ms, GRAB_ADJUST_MS,
+            "步长按这一段实测走了多远更新"
+        );
+
+        let mut overshot = settled(0.30, 1, 3);
+        advance_grab(&mut overshot, &mut motor, &mut arm, false);
+        assert!(
+            matches!(overshot.grab_phase, GrabPhase::Creep),
+            "退过头:再进"
+        );
+
+        let mut in_band = settled(0.41, 1, 3);
+        advance_grab(&mut in_band, &mut motor, &mut arm, false);
+        assert!(
+            matches!(in_band.grab_phase, GrabPhase::Turn),
+            "带内:盲转下爪"
+        );
+
+        let mut gave_up = settled(0.50, GRAB_BACKOFF_RETRY_MAX, 3);
+        advance_grab(&mut gave_up, &mut motor, &mut arm, false);
+        assert!(
+            matches!(gave_up.grab_phase, GrabPhase::Idle),
+            "调满仍太近:取消抓取"
+        );
+        assert!(matches!(gave_up.status, RobotStatus::ChaseTennis), "回追球");
+
+        // 观测窗(含兜底时长)过了还是一帧球都没看到:不得硬抓。
+        let mut lost = settled(0.0, 0, 0);
+        advance_grab(&mut lost, &mut motor, &mut arm, false);
+        assert!(
+            matches!(lost.grab_phase, GrabPhase::Idle),
+            "没看到球:取消抓取"
+        );
+    }
+
+    /// 驻留到点交给抓取时,看的是这一帧的原始面积(车已停稳):已经滑进下爪带以内 → 先短退,
+    /// 而不是带着刹车前的 EMA 读数直接下爪;落在带内 → 直接盲转,不多花时间。
+    #[test]
+    fn dwell_handoff_sets_the_distance_from_the_settled_raw_area() {
+        let cfg = config::Config::default(); // grab_area = 0.40
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        let mut run = |area: f32, robot: &mut RobotState| {
+            // 居中的正方形框,面积比 = area,完整在画面内。
+            let side = (area * 640.0 * 360.0).sqrt();
+            let det = Detection {
+                bbox: Box2d {
+                    x: 320.0,
+                    y: 120.0,
+                    w: side,
+                    h: side,
+                },
+                score: 0.95,
+                ..Detection::default()
+            };
+            handle_detections(&[det], None, 640, 360, None, robot, &mut motor, &mut arm);
+        };
+        let dwelling = |ema| RobotState {
+            gate: GrabGate {
+                ema,
+                engaged: true,
+                // 驻留早已计时到点。
+                since: Some(Instant::now() - Duration::from_millis(cfg.grab.grab_confirm_ms + 50)),
+                ..GrabGate::default()
+            },
+            ..RobotState::default()
+        };
+
+        // 车滑过了头:原始面积 0.46,EMA 还停在刹车前的 0.41(看起来“在带里”)。
+        let mut robot = dwelling(0.41);
+        run(cfg.grab.grab_area * 1.15, &mut robot);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Backoff),
+            "太近:先短退再下爪,实得 {:?}",
+            robot.grab_phase
+        );
+        assert_eq!(robot.adjust_ms, GRAB_ADJUST_MS);
+
+        let mut robot = dwelling(0.40);
+        run(cfg.grab.grab_area, &mut robot);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Turn),
+            "停在下爪带内:直接盲转,实得 {:?}",
+            robot.grab_phase
+        );
+
+        // 球贴脸:框被画面底边切小(面积比 0.17),低于下爪带却是太近 —— 用整段后退先退开,
+        // 而不是当成“太远”往前顶。
+        let mut robot = RobotState {
+            gate: GrabGate {
+                ema: 0.55,
+                engaged: true,
+                clipped_engaged: true,
+                since: Some(Instant::now() - Duration::from_millis(cfg.grab.grab_confirm_ms + 50)),
+                ..GrabGate::default()
+            },
+            ..RobotState::default()
+        };
+        let squashed = Detection {
+            bbox: Box2d {
+                x: 320.0,
+                y: 258.0,
+                w: 200.0,
+                h: 200.0, // y2 = 358,贴到画面底边
+            },
+            score: 0.95,
+            ..Detection::default()
+        };
+        handle_detections(
+            &[squashed],
+            None,
+            640,
+            360,
+            None,
+            &mut robot,
+            &mut motor,
+            &mut arm,
+        );
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Backoff),
+            "贴脸:先后退,实得 {:?}",
+            robot.grab_phase
+        );
+        assert_eq!(robot.adjust_ms, cfg.grab.grab_backoff_ms, "贴脸用整段后退");
     }
 
     /// 观测窗内不推进(车静止,只累积新读数);到期才按 ema 复判。
@@ -2547,7 +3144,8 @@ mod tests {
     fn backoff_settle_waits_for_fresh_frames_then_rejudges() {
         let cfg = config::Config::default();
         let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
-        let band = (cfg.grab.grab_area + cfg.grab.grab_area_max) / 2.0;
+        // 落在下爪带内(grab_area 附近)才算到位。
+        let band = cfg.grab.grab_area;
 
         let mut waiting = RobotState {
             grab_phase: GrabPhase::BackoffSettle {
@@ -2799,47 +3397,6 @@ mod tests {
         assert_eq!(straight_forward(0.10, true), 0);
     }
 
-    /// Backoff 到期的复判决策表:仍太近(面积达上限或球底出镜头)→再退
-    /// (有重试上限),退过头/封顶仍贴脸→取消,落在带内→盲转。
-    #[test]
-    fn backoff_next_decision_table() {
-        let cfg = gate_cfg(); // area=0.30, max=0.35
-        assert_eq!(backoff_next(0.42, false, &cfg, 0), BackoffNext::ReBackoff);
-        assert_eq!(
-            backoff_next(0.42, false, &cfg, GRAB_BACKOFF_RETRY_MAX),
-            BackoffNext::Abort,
-            "重试封顶仍太近:回追球重新逼近,不盲抓"
-        );
-        assert_eq!(
-            backoff_next(0.10, true, &cfg, 0),
-            BackoffNext::ReBackoff,
-            "裁切区面积读数失真(ema 被钉低),球底出镜头单独就构成继续后退"
-        );
-        assert_eq!(
-            backoff_next(0.10, true, &cfg, GRAB_BACKOFF_RETRY_MAX),
-            BackoffNext::Abort,
-            "封顶后仍贴脸也不得硬抓"
-        );
-        assert_eq!(backoff_next(0.32, false, &cfg, 0), BackoffNext::Turn);
-        // 退完略低于 grab_area 但仍在 BACKOFF_MIN_GRAB_RATIO(0.90) 带内:直接盲转抓球;
-        // 低于 0.90 则回追球重新逼近,防止距离太远够不着球导致抓空。
-        assert_eq!(
-            backoff_next(cfg.grab.grab_area * BACKOFF_MIN_GRAB_RATIO + 0.01, false, &cfg, 0),
-            BackoffNext::Turn,
-            "后退后落在近抓容差带内应直接进盲转"
-        );
-        assert_eq!(
-            backoff_next(cfg.grab.grab_area * 0.80, false, &cfg, 0),
-            BackoffNext::Abort,
-            "低于 0.90×grab_area 时距离过远易抓空,必须回追球重新逼近"
-        );
-        assert_eq!(
-            backoff_next(0.0, false, &cfg, 0),
-            BackoffNext::Abort,
-            "没看到球(未观测)不得硬抓"
-        );
-    }
-
     /// 球底贴出画面底边即判裁切;余量 BOTTOM_CLIP_PX 内算贴边。
     #[test]
     fn ball_bottom_clipped_boundary() {
@@ -2934,7 +3491,7 @@ mod tests {
         let mut robot = RobotState::default();
         let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
         let t0 = Instant::now();
-        start_grab(&mut robot, 0.30, t0, &mut arm);
+        start_grab(&mut robot, cfg.grab.grab_area, t0, &mut arm);
         assert!(
             matches!(robot.grab_phase, GrabPhase::Turn),
             "默认配置应跳过 PreGrabClaw 直接进 Turn,实得 {:?}",
@@ -2943,7 +3500,7 @@ mod tests {
 
         // 验证开启 2 次时状态机仍能正确跑完并交接 Turn。
         let mut debug_robot = RobotState {
-            area_ratio: 0.30,
+            area_ratio: cfg.grab.grab_area,
             grab_phase: GrabPhase::PreGrabClaw {
                 remaining: 2,
                 until: t0 + Duration::from_secs(1),

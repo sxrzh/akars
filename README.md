@@ -232,9 +232,10 @@ restart the program — no rebuild needed.
   as still holding it once the arm is up, and a ball that slips or gets shaken out
   mid-lift lets the (still commanded) jaws close the rest of the way. That is also
   the final holding state the bucket chase inherits. A **missed** grab never enters
-  the bucket/deposit stage — the claw reopens, the arm returns to the ready pose and
-  the car goes straight back to the chase -> grab loop, so a `chase_bucket = true`
-  car can no longer drive off hunting a bucket with an empty claw. Tune the
+  the bucket/deposit stage — the car goes straight back to the chase -> grab loop
+  with the claw left closed (the arm is already back at its ready pose after the
+  lift), so a `chase_bucket = true` car can no longer drive off hunting a bucket
+  with an empty claw. Tune the
   empty-close band with `[arm] grab_close_tolerance_deg` (degrees above the close
   angle still counted as empty) on the logged `claw closed to N deg` line; the
   boundary is `id2_angle_close + grab_close_tolerance_deg`, so it moves with the
@@ -247,6 +248,19 @@ restart the program — no rebuild needed.
   firmware does not answer `PRAD`). With no reply the verdict degrades to
   "unknown" and the old keep-going behavior is kept, so a car without position
   feedback keeps working exactly as before.
+- **The claw waits closed and only opens on the way down.** While the car chases,
+  the jaws sit closed at the ready pose: that is how the program starts
+  (`tuck_pos()`), how an empty close hands back to the chase (no reopening), and
+  how a deposit ends. The grab sequence closes the claw again right before the
+  distance adjust and the blind turn, so when the arm goes down the jaws open
+  during the 1 s descent instead of already being wide open — a wide-open claw
+  coming down is the wider silhouette and knocks an off-centre ball away with a
+  jaw tip first. The first ball and the re-grab after an empty close used to be
+  the two exceptions (they waited with the jaws open); both now take the same
+  path as every ball after a deposit. One exception stays on purpose: when a
+  release could not be confirmed the claw is left open so an unfallen ball is
+  not gripped again (`[bucket] deposit: keeping claw open`); the next grab
+  sequence closes it.
 - The grab trigger compares an **EMA-filtered** ball area ratio (`[grab]
   area_filter_alpha`) against `grab_area` with a **hysteresis band** (`[grab]
   grab_hysteresis_frac`, a fraction of `grab_area`): jitter of the raw YOLO box
@@ -254,11 +268,24 @@ restart the program — no rebuild needed.
   in **milliseconds** (`[grab] grab_confirm_ms`), not frames, so the trigger
   distance no longer depends on camera framerate. While confirming, the chassis
   actively brakes (`CMD_BRAKE`) instead of coasting to a stop, and once engaged the
-  straight segment stops creeping forward — the car holds the distance it crossed
-  the threshold at. `grab_area_max` should stay above `grab_area`; after each
-  back-off pulse the car holds still for a settle window and then the distance is
-  re-measured from fresh frames: still too close backs off again (up to 2 retries),
-  overshot aborts back to chasing, in-band proceeds to the blind turn.
+  straight segment stops creeping forward.
+- **The grab distance is closed-loop on the settled area.** `grab_area` is where
+  the ball should be when the claw goes down (the area it shows with the car
+  stopped at the claw's sweet spot), but it is also the brake line — and the car
+  still coasts several centimetres after the brake, so where it ends up is not
+  where it crossed the line. When the dwell fires the car has been braking for the
+  whole window, so the *raw* area of that frame is the real distance; it has to
+  lie in `grab_area × (1 ± [grab] grab_area_tol)`. Too close (the claw would land
+  ahead of the ball and only pinch its front half) → a short reverse pulse; too
+  far → a short forward pulse. After each pulse the car holds still for a settle
+  window and the distance is re-measured from fresh frames, up to 2 retries. The
+  first pulse lasts `[grab] grab_adjust_ms`; later pulses are sized from how far
+  the previous one actually moved the car (distance ∝ 1/√area) and doubled when it
+  did not move at all. Still out of band after the retries, or ball lost → abort
+  back to chasing. A ball inside the band goes straight to the blind turn with no
+  extra delay. `[grab] grab_area_max` only starts the continuous slow reverse
+  while the car is still chasing (the "ramming" distance); it no longer decides
+  where the grab happens.
 - **Ball-out-of-frame too-close signal**: the ball bbox shows the near-clip
   signature — its bottom edge touches the frame bottom, or the rigid-sphere box
   comes out squashed (width − height > 20px; fully-framed boxes measure within
@@ -268,9 +295,13 @@ restart the program — no rebuild needed.
   start (one wall-clock timed reverse pulse, then a settle window and a
   re-measure); once engaged the
   approach is left alone — the dwell already brakes every frame and hands over
-  to the grab sequence within ~200ms, whose too-close branch owns the measured
+  to the grab sequence within ~200ms, whose distance adjustment owns the measured
   back-off. Interrupting mid-dwell would cut every normal coast-in at the
-  claw's ~11cm sweet spot and loop chase↔reverse forever.
+  claw's ~11cm sweet spot and loop chase↔reverse forever. Once stopped, a ball
+  whose bottom is clipped while its area is inside the grab band is grabbed as it
+  is (normal for a low camera pitch); clipped *and* below the band means the box
+  was cut small by the frame edge — that is "too close", never "too far" — and
+  gets the full `grab_backoff_ms` reverse first.
 - Migration: the old `[grab] grab_confirm_threshold` (consecutive-frame count) is
   gone; leftover keys on a card are ignored and the dwell falls back to
   `grab_confirm_ms` (default 300ms, ~= the old 5 frames at 17fps).
@@ -291,19 +322,23 @@ car1 measured (k ~= 7.2-7.5 cm, valid 120cm down to ~11.5cm):
   0.39 -> ~11.5cm (armtest claw sweet spot)   0.58 -> ~8.4cm (bottom clipped)
 ```
 
-Pick the engage threshold from the desired claw gap: the car still coasts
-several centimeters after forward stops (brake is a coast `CMD_BRAKE`, dwell
-is ~200ms), so `engage distance ~= grab distance + coast distance`. On car1
-engage 0.20 + ~5cm coast fires the grab right at the armtest sweet spot
-(0.39 @ ~11.5cm ball-center distance, leaving roughly 3cm between bumper and
-ball). Area values above that spot are unreliable as a distance readout: once
+Set `grab_area` to the area the ball shows when it sits at the claw's sweet
+spot, measured with the car stopped (`akars armtest` finds the spot). It is
+both the brake line and the grab distance: the car brakes when the filtered
+area reaches it, coasts a few centimetres, and the closed-loop adjustment then
+walks it back or forward into `grab_area × (1 ± grab_area_tol)` before the
+claw goes down. So the claw lands on the same spot every time regardless of
+approach speed or battery. If it still pinches the front half of the ball (car
+too close) lower `grab_area` by 0.02–0.03 (≈ 4mm of distance around 0.39); if
+it grabs the rear half (too far) raise it by the same step. The `[grab]` log
+lines show every step: `too close for the claw (area=…, want …) -> back off
+120ms`, `settled at … -> grab`.
+Area values well above the sweet spot are unreliable as a distance readout: once
 the ball is closer than ~11.5cm its bottom edge leaves the frame, the bbox gets
-clipped and stops following `1/z^2` (k drops from ~7.3 to ~6.4 by 0.58). Keep
-both the engage threshold and any closed-loop band below the clipping onset;
+clipped and stops following `1/z^2` (k drops from ~7.3 to ~6.4 by 0.58). The
+area keeps growing monotonically there, which is all the closed loop needs, but
 re-check `k` per vehicle and after mounting changes; `akars motortest` verifies
-the chassis start/stop/reverse behavior the coast distance depends on, and
-`akars armtest` finds the physical claw sweet spot the engage threshold should
-land on after the coast.
+the chassis start/stop/reverse behavior the coast distance depends on.
 
 Test TPU inference on a single image:
 

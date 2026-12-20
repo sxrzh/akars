@@ -35,8 +35,10 @@ crawl_speed = 46
 
 # ── 抓取状态机:距离阈值、确认帧数、各段时长 ──
 [grab]
-grab_area = 0.39               # “够近可抓”的面积阈值
-grab_area_max = 0.46           # “太近了、先后退”的面积阈值,须大于 grab_area
+grab_area = 0.34               # 下爪时球应有的面积比:爪子正好夹在球心时,车停稳后量到的值。追球时它也是刹车线;滑行停稳后程序把距离收回它附近再下爪。夹到球前半截(车太近)就调小 0.02~0.03,夹到后半截(太远)就调大
+grab_area_max = 0.46           # “贴脸了”的面积阈值:追球中一到这条线就先直线慢退,须大于 grab_area。下爪距离不看它,看 grab_area
+grab_area_tol = 0.10           # 下爪带容差:停稳后面积比在 grab_area×(1±0.10) 内才下爪;太近短退、太远短进(10% ≈ 距离 ±5%)
+grab_adjust_ms = 120           # 下爪前精调第一段脉冲时长(ms);之后按上一段实际走了多远自动定步长
 grab_turn_count = 2            # 抓取前盲转微调次数(补偿爪子偏心)
 grab_turn_speed = 35           # 盲转微调速度(与 grab_turn_ms 成对标定)
 grab_turn_direction = "left"  # 盲转方向:left 左转 / right 右转,按爪子相对相机的偏心方向选(逐车不同)
@@ -44,7 +46,7 @@ area_filter_alpha = 0.4        # 面积比 EMA 系数(0~1):越小越平滑,单�
 grab_hysteresis_frac = 0.1     # “够近”触发线的滞回带宽(占 grab_area 比例):带内抖动不清驻留计
 grab_confirm_ms = 200 
 lost_grace_frames = 8          # 丢失宽限帧数,超过才判定真丢
-grab_backoff_ms = 200          # 太近时后退时长
+grab_backoff_ms = 200          # 球贴脸(框被画面底边切小)时先整段后退脱离的时长;下爪前的距离微调另用 grab_adjust_ms
 grab_turn_ms = 250             # 每次盲转微调时长
 grab_turn_gap_ms = 100         # 两次盲转之间的停稳间隔
 grab_close_ms = 200            # 闭爪后等待伺服到位
