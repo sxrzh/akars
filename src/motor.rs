@@ -68,12 +68,19 @@ impl Motor {
         motor.cmd_config(config.ppr, config.pwm_freq);
         eprintln!("[dbg][motor] CMD_CONFIG done");
         let cfg = crate::config::get();
-        let far_pwm = motor.effective_pwm(cfg.chassis.chase_speed_far);
+        let far_speed = cfg.chassis.chase_speed_far;
+        let (far_pwm, chase_scale_note) = match cfg.chassis.chase_speed_scale {
+            Some(scale) if scale > 0 => (
+                motor.scaled(scale).effective_pwm(far_speed),
+                format!(" via chase_scale={scale}%"),
+            ),
+            _ => (motor.effective_pwm(far_speed), String::new()),
+        };
         let near_pwm = motor.effective_pwm(cfg.chassis.chase_speed_near);
         let turn_pwm = motor.effective_pwm(cfg.chassis.turn_pulse_speed);
         let search_pwm = motor.effective_pwm(cfg.bucket.search_speed);
         eprintln!(
-            "[motor] scale={}% min_speed={} ppr={} pwm_freq={} (far={far_pwm}% near={near_pwm}% turn={turn_pwm}% bucket_search={search_pwm}%)",
+            "[motor] scale={}% min_speed={} ppr={} pwm_freq={} (far={far_pwm}%{chase_scale_note} near={near_pwm}% turn={turn_pwm}% bucket_search={search_pwm}%)",
             config.speed_scale, config.min_speed, config.ppr, config.pwm_freq
         );
         if config.speed_scale <= 55 {

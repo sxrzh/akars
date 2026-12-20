@@ -65,6 +65,33 @@ const BUCKET_BOX_STALL_CX_EPS: i32 = 10;
 /// 亮度网格每个采样点做块平均时的半径（`[c-4..=c+4]` 即 9×9 像素块，以 `c` 为中心，
 /// 既带来 9× 噪点抑制，又避免偶数对称窗口在边界上精确抵消）。
 const LUMA_PATCH_HALF: usize = 4;
+/// 绕行时车身中线离挡道球心的距离(厘米)。
+pub(crate) const BUCKET_AVOID_CLEARANCE_CM: f32 = 18.0;
+/// 挡道的球从画面里消失后,照原指令再直走的时长(毫秒)。
+pub(crate) const BUCKET_AVOID_HOLD_MS: u64 = 350;
+/// 单次绕行的时长上限(毫秒):也是放弃之后不再理球的那段时间。
+pub(crate) const BUCKET_AVOID_MAX_MS: u64 = 4000;
+/// 找桶旋转被挡住(撞墙)的判定时长(毫秒):静摩擦助推约每 1.3s 一次,这段时间里已经试过
+/// 仍转不动,而这一轮找桶里确实转过 —— 是被墙挡住,不是起步的静摩擦。
+pub(crate) const BUCKET_WALL_CRASH_MS: u64 = 2000;
+/// 撞墙脱困的倒车时长(毫秒):稍微退开一点,回头再旋转找桶。
+pub(crate) const BUCKET_WALL_BACKOFF_MS: u64 = 400;
+/// 球心到相机的距离 ≈ 这个值 / √面积比(厘米,见 README「Calibrating grab distances」)。
+const BALL_RANGE_CM: f32 = 7.3;
+/// 相机焦距(640 宽下的像素数):一个物体偏开车头方向多少弧度,画面里就偏开多少倍焦距的像素。
+const CAMERA_FOCAL_PX_640: f32 = 500.0;
+/// 面积比不到这么大的球还在 1.5m 开外,不构成挡道。
+pub(crate) const OBSTACLE_MIN_AREA: f32 = 0.002;
+/// 面积比到了这么大,球已经并到车头旁边(约 23cm):这一颗算是让过去了。
+const OBSTACLE_PASSED_AREA: f32 = 0.10;
+/// 绕行以来球的面积比至少要涨到这个倍数,才算车确实在靠近它;这么久(毫秒)里不涨就放弃。
+const BALL_GROWTH_FACTOR: f32 = 1.08;
+const BALL_GROWTH_TIMEOUT_MS: u64 = 1000;
+/// 爪里那颗球(或者已经到了爪下的球)的样子:框底落在画面底部这一段里,或者又大又居中。
+/// 持球趋近时它一直在画面正下方,不能当成路上的球。
+pub(crate) const OWN_BALL_BOTTOM_FRAC: f32 = 0.88;
+pub(crate) const OWN_BALL_AREA_FRAC: f32 = 0.8;
+pub(crate) const OWN_BALL_CENTER_FRAC: f32 = 0.30;
 
 /// 三级趋近速度（远距快跑 / 中距趋近 / 近距制动）的加载期归一化。
 ///
@@ -1050,6 +1077,145 @@ impl BucketProgressStall {
     }
 }
 
+// ── 持球趋近时绕开路上的其他球 ──────────────────────────────────────────
+
+/// 持球趋近桶时,路上离车最近的那颗不是爪里拿着的球(由 `robot.rs` 从识别结果里挑出来)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallObstacle {
+    /// 球框面积 / 画面面积:越大越近。
+    pub(crate) area_ratio: f32,
+    /// 球心在画面里的横坐标(全分辨率像素)。
+    pub(crate) cx: i32,
+}
+
+/// 这一帧趋近该怎么走(见 [`BucketTrack::steer_around_ball`])。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BallSteer {
+    /// 对准球旁边那一点绕过去:对准点的横坐标,以及选速度档用的面积比。
+    Around { cx: i32, speed_area: f32 },
+    /// 球刚从视野里消失:照上一帧的绕行指令直走。
+    Hold((i32, i32)),
+    /// 不用绕,照常对准桶。
+    None,
+}
+
+/// 一次绕行的状态(保持 `Copy`:`BucketTrack` 在 `RobotState` 里)。
+#[derive(Clone, Copy, Debug, Default)]
+struct BallAvoid {
+    /// 正在绕行。
+    active: bool,
+    /// 从球的哪一侧过:+1 右、-1 左。
+    side: f32,
+    started: Option<Instant>,
+    /// 最后一次看到挡道球的时刻。
+    last_seen: Option<Instant>,
+    /// 上一帧的绕行指令:球不见后的那一小段直走照它走。
+    last_cmd: (i32, i32),
+    /// 绕行以来球最大的面积比,和它最后一次明显变大(车确实在靠近)的时刻。
+    peak_area: f32,
+    grew_at: Option<Instant>,
+    /// 放弃绕行后到这一刻为止不再理球。
+    block_until: Option<Instant>,
+}
+
+impl BallAvoid {
+    /// 这次绕行结束(让过去了,或者离开趋近阶段):下一次从零开始,但不解除放弃后的冷却。
+    fn stop(&mut self) {
+        *self = Self {
+            block_until: self.block_until,
+            ..Self::default()
+        };
+    }
+
+    /// 放弃这次绕行,之后 `until` 之前不再理路上的球。
+    fn give_up(&mut self, until: Instant) {
+        *self = Self {
+            block_until: Some(until),
+            ..Self::default()
+        };
+    }
+}
+
+/// 车身中线离球心 `clearance_cm` 时,球该在画面里偏离车头方向多少像素:距离 ≈
+/// [`BALL_RANGE_CM`] / √面积比,偏角 ≈ 间距 / 距离,像素 = 焦距 × 偏角。所以球越近
+/// (面积比越大),要让开的像素越多 —— 直着走向“球旁边那一点”正好是以这个间距平行掠过它。
+fn clearance_px(area_ratio: f32, clearance_cm: f32, image_w: i32) -> f32 {
+    let focal = CAMERA_FOCAL_PX_640 * image_w as f32 / 640.0;
+    focal * clearance_cm * area_ratio.max(0.0).sqrt() / BALL_RANGE_CM
+}
+
+/// 从球的哪一侧过:+1 右、-1 左。桶在球的哪一侧就从哪一侧过 —— 绕的路最短,绕完桶多半还在
+/// 画面里;两边一样远时靠左(抓球前车会先向左盲转,爪子在车头偏右的一侧,左边更空);
+/// 桶已经转出画面时沿用上一次的方向。
+fn pass_side(ball_off: f32, bucket_off: Option<f32>, previous: f32) -> f32 {
+    match bucket_off {
+        Some(b) if b > ball_off => 1.0,
+        Some(_) => -1.0,
+        None if previous == 0.0 => -1.0,
+        None => previous,
+    }
+}
+
+/// 撞墙判定:被驱动旋转但画面持续静止。与 [`MotionStallKick`] 分开 —— 助推负责
+/// “起步转不起来”的静摩擦;这一轮找桶里确实转过、现在又长时间静止,才是撞墙,
+/// 那时该做的是倒车脱困,不是继续加力顶(见 [`BucketTrack::begin_wall_escape`])。
+#[derive(Clone, Copy, Debug, Default)]
+struct WallCrash {
+    prev_luma: Option<LumaSnapshot>,
+    /// 这一轮找桶以来画面确实变过(车动过):起步时还没动,不判撞墙。
+    ever_moved: bool,
+    /// 连续静止从何时起;画面一动或桶出现在面前就清零。
+    still_since: Option<Instant>,
+}
+
+impl WallCrash {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 只更新画面、不动静止计时:桶在面前时停车是正常的(确认驻留、制动区、等桶回来),
+    /// 不构成撞墙证据。
+    fn observe(&mut self, frame: Option<(&[u8], i32, i32)>) {
+        if let Some((pixels, w, h)) = frame {
+            if let Some(cur) = LumaSnapshot::capture(pixels, w, h) {
+                if self
+                    .prev_luma
+                    .as_ref()
+                    .is_some_and(|prev| prev.mean_abs_diff(&cur) >= STALL_LUMA_DIFF_THRESH)
+                {
+                    self.ever_moved = true;
+                }
+                self.prev_luma = Some(cur);
+            }
+        }
+        self.still_since = None;
+    }
+
+    /// 判定一帧:返回 `Some(已连续静止多久)` 表示这一帧画面没有在动。
+    fn step(&mut self, frame: Option<(&[u8], i32, i32)>, now: Instant) -> Option<Duration> {
+        let Some((pixels, w, h)) = frame else {
+            // 拿不到画面:证据不足,静止计时清零,别拿旧数据判撞墙。
+            self.still_since = None;
+            return None;
+        };
+        let Some(cur) = LumaSnapshot::capture(pixels, w, h) else {
+            self.still_since = None;
+            return None;
+        };
+        let moved = self
+            .prev_luma
+            .as_ref()
+            .is_some_and(|prev| prev.mean_abs_diff(&cur) >= STALL_LUMA_DIFF_THRESH);
+        self.prev_luma = Some(cur);
+        if moved {
+            self.ever_moved = true;
+            self.still_since = None;
+            return None;
+        }
+        Some(now.saturating_duration_since(*self.still_since.get_or_insert(now)))
+    }
+}
+
 // ── 状态机 ────────────────────────────────────────────────────────────────
 
 /// 放球后的倒退时长 → 目的地相。`ms = 0` 表示不退（机械臂在桶口原地回位，旧行为）。
@@ -1111,6 +1277,8 @@ pub enum BucketPhase {
     },
     /// 没配置倒退（`deposit_backoff_ms = 0`）时：机械臂原地回位并合爪后的等待，然后交还追球。
     DepositHome { until: Instant },
+    /// 撞墙脱困：找桶旋转被挡住，直线倒车一小段，退开后回到 `Find` 旋转找桶。
+    WallEscape { until: Instant },
 }
 
 /// 桶流程的全部状态。必须保持 `Copy` —— `RobotState` 依赖它。
@@ -1133,6 +1301,10 @@ pub struct BucketTrack {
     stall: MotionStallKick,
     /// 趋近阶段桶检测框进展停滞监测（兜底亮度噪点/频闪）。
     progress_stall: BucketProgressStall,
+    /// 趋近时绕开路上其他球的状态。
+    avoid: BallAvoid,
+    /// 撞墙判定:连续静止 + 这一轮找桶里确实动过(见 `WallCrash`)。
+    wall: WallCrash,
 }
 
 impl Default for BucketTrack {
@@ -1147,6 +1319,8 @@ impl Default for BucketTrack {
             lift_retries: 0,
             stall: MotionStallKick::default(),
             progress_stall: BucketProgressStall::default(),
+            avoid: BallAvoid::default(),
+            wall: WallCrash::default(),
         }
     }
 }
@@ -1155,6 +1329,12 @@ impl BucketTrack {
     /// 桶流程是不是正在进行（主循环据此决定走不走拷贝路径）。
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, BucketPhase::Idle)
+    }
+
+    /// 正在朝桶开:这时才会推到路上的球,主循环据此决定这一帧要不要跑网球识别。
+    /// 原地找桶、刹车和放球阶段车不往前走,不必识别。
+    pub fn drives_toward_bucket(&self) -> bool {
+        matches!(self.phase, BucketPhase::Approaching)
     }
 
     #[cfg(test)]
@@ -1183,6 +1363,8 @@ impl BucketTrack {
         self.lift_retries = 0;
         self.stall.reset();
         self.progress_stall.reset();
+        self.avoid = BallAvoid::default();
+        self.wall.reset();
     }
 
     /// 收尾：清干净状态并把控制权交回追球。
@@ -1196,6 +1378,8 @@ impl BucketTrack {
         self.lift_retries = 0;
         self.stall.reset();
         self.progress_stall.reset();
+        self.avoid = BallAvoid::default();
+        self.wall.reset();
         eprintln!("[bucket] done -> back to chase");
         BucketOutcome::Finished
     }
@@ -1217,11 +1401,133 @@ impl BucketTrack {
         );
     }
 
+    /// 持球趋近时,路上有别的球挡道就对准球旁边那一点绕过去(见 [`clearance_px`]、
+    /// [`pass_side`]),返回这一帧该怎么走;不用绕时返回 [`BallSteer::None`],照常对准桶。
+    fn steer_around_ball(
+        &mut self,
+        obstacle: Option<BallObstacle>,
+        bucket: Option<BucketResult>,
+        half_w: i32,
+        now: Instant,
+        cfg: &config::BucketConfig,
+    ) -> BallSteer {
+        let ball = match obstacle {
+            Some(ball) if cfg.avoid_balls => Some(ball),
+            _ => None,
+        };
+        let limit = Duration::from_millis(cfg.avoid_max_ms);
+        if self.avoid.block_until.is_some_and(|t| now < t) {
+            return BallSteer::None;
+        }
+        if let Some(ball) = ball {
+            let ball_off = ball.cx as f32 - half_w as f32;
+            let bucket_off = bucket.map(|b| b.cx as f32 - half_w as f32);
+            let clearance = clearance_px(ball.area_ratio, cfg.avoid_clearance_cm, half_w * 2);
+            // 球离车头的横向偏差比“该让开的间距”还小,就是挡在去桶的路上。
+            let in_the_way = bucket_off.is_some_and(|b| (ball_off - b).abs() < clearance);
+            if ball.area_ratio < OBSTACLE_PASSED_AREA && (in_the_way || self.avoid.active) {
+                // 球比绕行以来见过的明显变大:车确实在靠近它。
+                if ball.area_ratio >= self.avoid.peak_area * BALL_GROWTH_FACTOR {
+                    self.avoid.peak_area = ball.area_ratio;
+                    self.avoid.grew_at = Some(now);
+                }
+                let over_time = self.avoid.started.is_some_and(|t| now >= t + limit);
+                // 绕了一会儿球却一点没变大:车并没有在靠近它 —— 多半是认错了(比如把爪里那颗
+                // 当成了路上的球),再绕下去只会越走越偏。
+                let not_closing = self
+                    .avoid
+                    .grew_at
+                    .is_some_and(|t| now >= t + Duration::from_millis(BALL_GROWTH_TIMEOUT_MS));
+                if over_time || not_closing {
+                    eprintln!(
+                        "[bucket] avoid: gave up ({}, area={:.3}) -> back to the bucket",
+                        if over_time {
+                            "took too long"
+                        } else {
+                            "ball not getting closer"
+                        },
+                        ball.area_ratio
+                    );
+                    self.avoid.give_up(now + limit);
+                    return BallSteer::None;
+                }
+                if !self.avoid.active {
+                    eprintln!(
+                    "[bucket] avoid: ball in the way (area={:.3}, cx={}) -> passing on the {} side",
+                    ball.area_ratio,
+                    ball.cx,
+                    if pass_side(ball_off, bucket_off, 0.0) > 0.0 { "right" } else { "left" }
+                );
+                }
+                let side = pass_side(ball_off, bucket_off, self.avoid.side);
+                self.avoid.active = true;
+                self.avoid.side = side;
+                self.avoid.started.get_or_insert(now);
+                self.avoid.last_seen = Some(now);
+                self.stall.reset();
+                self.progress_stall.reset();
+                // 慢一档走:速度档按“桶至少已经到中距”来选。
+                let speed_area = bucket
+                    .map_or(0.0, |b| b.area_ratio)
+                    .max(cfg.area_brake * 0.5);
+                let cx = half_w as f32 + ball_off + side * clearance;
+                return BallSteer::Around {
+                    cx: cx.round() as i32,
+                    speed_area,
+                };
+            }
+        }
+        // 球从画面里消失了,或者已经并到车头旁:照原指令再直走一小段,免得车头刚到球旁边
+        // 就转回去扫到它。
+        if !self.avoid.active {
+            return BallSteer::None;
+        }
+        let held = self
+            .avoid
+            .last_seen
+            .is_none_or(|t| now >= t + Duration::from_millis(cfg.avoid_hold_ms));
+        let over_time = self.avoid.started.is_some_and(|t| now >= t + limit);
+        if !held && !over_time {
+            return BallSteer::Hold(self.avoid.last_cmd);
+        }
+        eprintln!("[bucket] avoid: ball passed -> back to the bucket");
+        self.avoid.stop();
+        BallSteer::None
+    }
+
+    /// 判定撞墙:进入短促倒车脱困(见 `BucketPhase::WallEscape`)。`still` 是已经连续
+    /// 静止的时长,打日志用。
+    fn begin_wall_escape(&mut self, still: Duration, motor: &mut Motor, now: Instant) {
+        eprintln!(
+            "[bucket] wall crash: spinning but stuck for {:.1}s with no bucket in view -> back off",
+            still.as_secs_f32()
+        );
+        self.stall.reset();
+        self.progress_stall.reset();
+        // ever_moved 保留不动:能判到撞墙就说明车动过;倒车也确实是运动,
+        // 脱困之后再被挡住,不必重新等“起步”。
+        let ms = config::get().bucket.wall_backoff_ms;
+        self.phase = BucketPhase::WallEscape {
+            until: now + Duration::from_millis(ms),
+        };
+        self.phase_frames = 0;
+        // 立即开始倒车,别让上一条旋转指令再多锁存一帧。
+        let base = config::get().chassis.backward_speed;
+        let spd = motor.breakaway_speed(base, BREAKAWAY_TARGET_PWM);
+        motor.backward(spd);
+        eprintln!(
+            "[bucket] wall escape: reversing {ms}ms at speed={spd} (pwm={}%)",
+            motor.effective_pwm(spd)
+        );
+    }
+
     /// 推进一帧。`frame` 是拷贝路径(ioctl 4)拿到的平面 YUV 原始字节 ——
     /// 相机 I/O 留在调用方，这里只吃字节，所以单测能直接喂合成帧。
+    /// `obstacle` 是调用方从同一帧的网球识别里挑出的挡道球(趋近阶段才有,见 `drives_toward_bucket`)。
     pub fn step(
         &mut self,
         frame: FrameView<'_>,
+        obstacle: Option<BallObstacle>,
         motor: &mut Motor,
         arm: &mut Arm,
         now: Instant,
@@ -1451,6 +1757,25 @@ impl BucketTrack {
                 self.finish()
             }
 
+            BucketPhase::WallEscape { until } => {
+                // 贴着墙倒车:与放球后的倒退同一个物理动作(静摩擦下限 + 脱困目标 PWM)。
+                if now < until {
+                    let base = config::get().chassis.backward_speed;
+                    let spd = motor.breakaway_speed(base, BREAKAWAY_TARGET_PWM);
+                    motor.backward(spd);
+                    return BucketOutcome::Busy;
+                }
+                motor.brake();
+                // 退开 → 回头旋转找桶。ever_moved 保留:再被挡住就不必重新等起步。
+                self.phase = BucketPhase::Find;
+                self.confirm = 0;
+                self.lost = 0;
+                self.find_started = Some(now);
+                self.phase_frames = 0;
+                eprintln!("[bucket] wall escape done -> searching for the bucket again");
+                BucketOutcome::Busy
+            }
+
             BucketPhase::Find => {
                 let started = *self.find_started.get_or_insert(now);
                 match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
@@ -1459,6 +1784,9 @@ impl BucketTrack {
                         self.lost = 0;
                         self.stall.reset();
                         self.progress_stall.reset();
+                        // 桶在面前:停车(确认驻留)是正常动作,不算撞墙证据;只更新画面、
+                        // 保留“车动过”的记忆。
+                        self.wall.observe(Some((frame.pixels, width, height)));
                         // 确认期内站定不动，别边转边确认。
                         motor.standby();
                         if self.confirm >= cfg.confirm_frames {
@@ -1481,6 +1809,21 @@ impl BucketTrack {
                     None => {
                         self.confirm = 0;
                         self.lost += 1;
+                        // 撞墙判定:被驱动旋转但画面持续静止够久。起步时还没转起来不算 ——
+                        // 那交给下面的静摩擦助推;助推也解不开、而这一轮找桶里确实转过,
+                        // 面前又没有桶(本分支桶本来就没检测到),就是撞墙了:倒车脱困。
+                        if cfg.wall_escape {
+                            if let Some(still) =
+                                self.wall.step(Some((frame.pixels, width, height)), now)
+                            {
+                                if self.wall.ever_moved
+                                    && still >= Duration::from_millis(cfg.wall_crash_ms)
+                                {
+                                    self.begin_wall_escape(still, motor, now);
+                                    return BucketOutcome::Busy;
+                                }
+                            }
+                        }
                         // 按 `[bucket] search_direction`（默认左转）原地旋转扫桶；
                         // 轮速经过 `[chassis] turn_reverse` 极性镜像，使日志里的左/右始终对应物理方向。
                         let p = turn_polarity();
@@ -1527,11 +1870,36 @@ impl BucketTrack {
             }
 
             BucketPhase::Approaching => {
-                match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
+                let bucket =
+                    detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres);
+                // 路上有球挡道:这一帧对准球旁边那一点,不看桶在哪。
+                match self.steer_around_ball(obstacle, bucket, width / 2, now, &cfg) {
+                    BallSteer::Around { cx, speed_area } => {
+                        let mut motor = motor.scaled(approach_pwm_scale(&cfg, motor));
+                        let (l, r) = approach_command_for_motor(
+                            speed_area,
+                            cx,
+                            width / 2,
+                            turn_polarity(),
+                            &motor,
+                        );
+                        self.avoid.last_cmd = (l, r);
+                        motor.drive(l, r);
+                        return BucketOutcome::Busy;
+                    }
+                    BallSteer::Hold((l, r)) => {
+                        motor.drive(l, r);
+                        return BucketOutcome::Busy;
+                    }
+                    BallSteer::None => {}
+                }
+                match bucket {
                     None => {
                         self.lost += 1;
                         self.stall.reset();
                         self.progress_stall.reset();
+                        // 等桶回来是故意停车,不算撞墙证据。
+                        self.wall.observe(Some((frame.pixels, width, height)));
                         if self.lost > cfg.lost_frames {
                             self.phase = BucketPhase::Find;
                             self.confirm = 0;
@@ -1552,6 +1920,8 @@ impl BucketTrack {
                     }
                     Some(r) => {
                         self.lost = 0;
+                        // 桶在面前:停车(制动区/放球)不算撞墙证据,只保留运动记忆。
+                        self.wall.observe(Some((frame.pixels, width, height)));
                         if r.area_ratio >= cfg.area_deposit {
                             self.stall.reset();
                             self.progress_stall.reset();
@@ -2201,6 +2571,15 @@ mod tests {
         }
 
         fn step(&mut self, frame: &[u8], now: Instant) -> BucketOutcome {
+            self.step_with(frame, now, None)
+        }
+
+        fn step_with(
+            &mut self,
+            frame: &[u8],
+            now: Instant,
+            obstacle: Option<BallObstacle>,
+        ) -> BucketOutcome {
             self.track.step(
                 FrameView {
                     pixels: frame,
@@ -2208,6 +2587,7 @@ mod tests {
                     height: 480,
                     planar: PlanarFormat::I420,
                 },
+                obstacle,
                 &mut self.motor,
                 &mut self.arm,
                 now,
@@ -2753,6 +3133,7 @@ mod tests {
                     height: H,
                     planar: PlanarFormat::I420,
                 },
+                None,
                 &mut motor,
                 &mut arm,
                 t0 + Duration::from_millis(50 * i as u64),
@@ -2778,6 +3159,7 @@ mod tests {
                     height: H,
                     planar: PlanarFormat::I420,
                 },
+                None,
                 &mut motor,
                 &mut arm,
                 t0 + Duration::from_millis(50 * (i as u64 + 5)),
@@ -2987,5 +3369,373 @@ mod tests {
         // 默认远距档 55 → 死区映射 64 → ×50% = 32% PWM。
         assert_eq!(rig.motor.last_pwm, Some((32, 32)));
         assert_eq!(rig.motor.speed_scale(), 50);
+    }
+
+    // ── 持球趋近时绕开路上的其他球 ────────────────────────────────────────
+
+    /// 让开的像素数随球变近(面积比变大)按 √面积比增长,和间距、帧宽成正比。
+    #[test]
+    fn clearance_px_follows_distance_and_clearance() {
+        let far = clearance_px(0.002, 18.0, 640);
+        let near = clearance_px(0.02, 18.0, 640);
+        assert!((far - 55.2).abs() < 0.5, "1.5m 外让开约 55px,实得 {far}");
+        assert!(
+            (near - 174.4).abs() < 0.5,
+            "50cm 处让开约 174px,实得 {near}"
+        );
+        assert!(
+            (near / far - 10f32.sqrt()).abs() < 0.01,
+            "面积比 10 倍 → 让开 √10 倍"
+        );
+        assert!(
+            (clearance_px(0.002, 9.0, 640) - far / 2.0).abs() < 0.01,
+            "间距减半,让开一半"
+        );
+        assert!(
+            (clearance_px(0.002, 18.0, 320) - far / 2.0).abs() < 0.01,
+            "按帧宽等比缩放"
+        );
+    }
+
+    /// 从桶所在的那一侧绕:绕的路最短。桶不在了沿用上次的方向;两边一样远靠左。
+    #[test]
+    fn passes_on_the_bucket_side_of_the_ball() {
+        assert_eq!(pass_side(0.0, Some(80.0), -1.0), 1.0, "桶在球右边 → 右侧过");
+        assert_eq!(
+            pass_side(0.0, Some(-80.0), 1.0),
+            -1.0,
+            "桶在球左边 → 左侧过"
+        );
+        assert_eq!(pass_side(10.0, Some(10.0), 1.0), -1.0, "一样远 → 靠左");
+        assert_eq!(pass_side(10.0, None, 1.0), 1.0, "桶看不见 → 沿用上次");
+        assert_eq!(pass_side(10.0, None, 0.0), -1.0, "没有上次 → 靠左");
+    }
+
+    /// 已确认桶、正在趋近的台架:电机缩放 100%、死区下限 1,记下的 PWM 就是逻辑轮速。
+    fn approaching_rig() -> Rig {
+        let mut rig = Rig {
+            track: BucketTrack::default(),
+            motor: Motor::mock_with_scale(100, 1),
+            arm: Arm::mock(),
+        };
+        let now = Instant::now();
+        rig.track.start();
+        let frame = small_bucket_frame();
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            rig.step(&frame, now);
+        }
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        rig
+    }
+
+    /// 去桶的路上有球:对准球旁边那一点(间距换算成的像素),从桶所在的那一侧过,并降一档速度。
+    #[test]
+    fn approach_swerves_around_a_ball_in_the_way() {
+        let mut rig = approaching_rig();
+        let now = Instant::now();
+        let frame = small_bucket_frame(); // 桶在正中(cx = 320),还在远处
+        let ball = BallObstacle {
+            area_ratio: 0.01,
+            cx: 330,
+        };
+        rig.step_with(&frame, now, Some(ball));
+        assert!(rig.track.avoid.active, "球挡在去桶的路上 → 绕行");
+        assert_eq!(rig.track.avoid.side, -1.0, "桶在球的左边 → 从左侧过");
+
+        // 对准点 = 画面中心 + 球的偏差 − 间距;速度档按“桶至少到了中距”选。
+        let clearance = clearance_px(
+            ball.area_ratio,
+            config::get().bucket.avoid_clearance_cm,
+            640,
+        );
+        let target = (320.0 + 10.0 - clearance).round() as i32;
+        let (l, r) = approach_command_for_motor(0.35, target, 320, turn_polarity(), &rig.motor);
+        assert_eq!(rig.motor.last_pwm, Some((l as i16, r as i16)));
+        let (mid, _) = approach_command_for_motor(0.35, 320, 320, turn_polarity(), &rig.motor);
+        let (fast, _) = approach_command_for_motor(0.10, 320, 320, turn_polarity(), &rig.motor);
+        assert!(l < r, "从左侧过:左轮慢、右轮快,实得 {l}/{r}");
+        assert_eq!(l + r, 2 * mid, "绕行时走中距档");
+        assert!(
+            mid < fast,
+            "中距档应比远距档慢(缩放 100%、下限 1 时应完全不打折)"
+        );
+    }
+
+    /// 球在去桶的路旁边(偏开得比间距还多):不挡道,照常对准桶。
+    #[test]
+    fn approach_ignores_a_ball_beside_the_path() {
+        let mut rig = approaching_rig();
+        let ball = BallObstacle {
+            area_ratio: 0.01,
+            cx: 480,
+        };
+        rig.step_with(&small_bucket_frame(), Instant::now(), Some(ball));
+        let (l, r) = approach_command_for_motor(0.10, 320, 320, turn_polarity(), &rig.motor);
+        assert_eq!(rig.motor.last_pwm, Some((l as i16, r as i16)));
+        assert!(!rig.track.avoid.active);
+    }
+
+    /// 绕行把桶转出画面时照旧绕;球并到车头旁之后照原指令再直走一小段,然后才回头找桶。
+    #[test]
+    fn keeps_passing_while_the_bucket_is_out_of_view_then_straights_out() {
+        let mut rig = approaching_rig();
+        let hold = config::get().bucket.avoid_hold_ms;
+        let now = Instant::now();
+        let ball = BallObstacle {
+            area_ratio: 0.01,
+            cx: 330,
+        };
+        rig.step_with(&small_bucket_frame(), now, Some(ball));
+        let around = rig.motor.last_pwm;
+        assert!(around.is_some());
+        assert!(rig.track.avoid.active);
+
+        // 桶转出了画面:只要球还在前面(而且在变大,车确实在靠近它),照旧绕 —— 绕多久都算绕,
+        // 不会被当成“球不见了”。
+        let later = now + Duration::from_millis(10 * hold);
+        let closer = BallObstacle {
+            area_ratio: 0.02,
+            cx: 330,
+        };
+        rig.step_with(&no_bucket_frame(), later, Some(closer));
+        assert!(rig.track.avoid.active, "球还在前面 → 还在绕");
+        let around = rig.motor.last_pwm;
+        assert!(
+            matches!(around, Some((l, r)) if l < r),
+            "还在往左绕,实得 {around:?}"
+        );
+
+        // 球已经并到车头旁(面积比过了线):这一颗算让过去了,照原指令直走。
+        let alongside = BallObstacle {
+            area_ratio: OBSTACLE_PASSED_AREA + 0.02,
+            cx: 330,
+        };
+        rig.step_with(&no_bucket_frame(), later, Some(alongside));
+        assert_eq!(rig.motor.last_pwm, around, "车头刚到球旁,别急着转回去");
+        rig.step_with(&no_bucket_frame(), later, None);
+        assert_eq!(rig.motor.last_pwm, around, "球不见了也再直走一小段");
+        assert!(rig.track.avoid.active);
+
+        // 直走够了:回头对准桶(桶又回来了 → 直着走向它)。
+        rig.step_with(
+            &small_bucket_frame(),
+            later + Duration::from_millis(hold),
+            None,
+        );
+        assert!(!rig.track.avoid.active);
+        let (l, r) = approach_command_for_motor(0.10, 320, 320, turn_polarity(), &rig.motor);
+        assert_eq!(rig.motor.last_pwm, Some((l as i16, r as i16)));
+    }
+
+    /// 绕了一会儿球却一点没变大:车没在靠近它(多半是认错了,比如把爪里那颗当成了路上的球),
+    /// 放弃这次绕行并冷却一段时间;球确实在变大就继续绕。
+    /// 绕了一会儿球却一点没变大:车没在靠近它(多半是认错了,比如把爪里那颗当成了路上的球),
+    /// 放弃这次绕行并冷却一段时间;球确实在变大就继续绕。
+    #[test]
+    fn gives_up_unless_the_ball_is_getting_closer() {
+        let mut rig = approaching_rig();
+        let cfg = config::get().bucket;
+        let now = Instant::now();
+        let frame = small_bucket_frame();
+        let at = |area_ratio| BallObstacle {
+            area_ratio,
+            cx: 330,
+        };
+        let homing =
+            |motor: &Motor| approach_command_for_motor(0.10, 320, 320, turn_polarity(), motor);
+        rig.step_with(&frame, now, Some(at(0.01)));
+        assert!(rig.track.avoid.active);
+
+        // 一秒里球一点没变大(或只大了一点点):车没在靠近它 → 放弃。
+        let t1 = now + Duration::from_millis(BALL_GROWTH_TIMEOUT_MS);
+        rig.step_with(&frame, t1, Some(at(0.0102)));
+        assert!(!rig.track.avoid.active, "一秒里只大了 1% → 不算在靠近,放弃");
+        let (l, r) = homing(&rig.motor);
+        assert_eq!(
+            rig.motor.last_pwm,
+            Some((l as i16, r as i16)),
+            "放弃后照常对准桶"
+        );
+
+        // 冷却期内再看到球也不理 —— 中途离开过趋近阶段(丢了桶回去找、又找到)也不解除冷却;
+        // 冷却期过了才重新绕。
+        let t2 = t1 + Duration::from_millis(100);
+        rig.step_with(&frame, t2, Some(at(0.02)));
+        assert!(!rig.track.avoid.active, "冷却期内不理球");
+        for _ in 0..BUCKET_LOST_FRAMES + 1 {
+            rig.step_with(&no_bucket_frame(), t2, None);
+        }
+        assert_eq!(rig.track.phase(), BucketPhase::Find);
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            rig.step_with(&frame, t2, None);
+        }
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        rig.step_with(&frame, t2, Some(at(0.02)));
+        assert!(!rig.track.avoid.active, "离开过趋近阶段,冷却照样算");
+        let later = t1 + Duration::from_millis(cfg.avoid_max_ms);
+        rig.step_with(&frame, later, Some(at(0.02)));
+        assert!(rig.track.avoid.active, "冷却期过了重新绕");
+        assert_eq!(rig.track.avoid.started, Some(later), "重新计时");
+
+        // 球确实在变大:不会因为“不靠近”被放弃;但绕到单次上限还是放弃。
+        rig.step_with(&frame, later + Duration::from_millis(2000), Some(at(0.03)));
+        assert!(rig.track.avoid.active, "球在靠近 → 继续绕");
+        rig.step_with(
+            &frame,
+            later + Duration::from_millis(cfg.avoid_max_ms),
+            Some(at(0.05)),
+        );
+        assert!(!rig.track.avoid.active, "绕到单次上限 → 放弃");
+    }
+
+    /// 只有朝桶开的阶段车在往前走,才需要主循环跑网球识别。
+    #[test]
+    fn only_the_approach_watches_for_balls() {
+        let mut rig = Rig::new();
+        assert!(!rig.track.drives_toward_bucket());
+        rig.track.start();
+        assert!(!rig.track.drives_toward_bucket(), "原地找桶时不往前走");
+        let frame = small_bucket_frame();
+        let now = Instant::now();
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            rig.step(&frame, now);
+        }
+        assert!(rig.track.drives_toward_bucket());
+        rig.track.phase = BucketPhase::Braking { until: now };
+        assert!(!rig.track.drives_toward_bucket(), "刹车放球时不往前走");
+    }
+
+    // ── 撞墙脱困 ─────────────────────────────────────────────────────────
+
+    /// 缩放 100%、死区下限 1 的台架:记下的 PWM 就是逻辑轮速,倒车看得一清二楚。
+    fn wall_rig() -> Rig {
+        Rig {
+            track: BucketTrack::default(),
+            motor: Motor::mock_with_scale(100, 1),
+            arm: Arm::mock(),
+        }
+    }
+
+    /// 起步(这一轮找桶里还没动过)不算撞墙:那是静摩擦,交给助推,不倒车。
+    #[test]
+    fn wall_crash_needs_motion_first() {
+        let mut rig = wall_rig();
+        rig.track.start();
+        let now = Instant::now();
+        let stuck = no_bucket_frame();
+        let crash = config::get().bucket.wall_crash_ms;
+        for i in 0..(crash / 60 + 20) {
+            rig.step(&stuck, now + Duration::from_millis(i * 60));
+            assert!(
+                !matches!(rig.track.phase(), BucketPhase::WallEscape { .. }),
+                "起步还没动过,不判撞墙"
+            );
+        }
+        assert!(matches!(rig.track.phase(), BucketPhase::Find));
+        assert!(!rig.track.wall.ever_moved, "全程静止,车确实没动过");
+    }
+
+    /// 动过之后再长时间静止(面前又没有桶):判撞墙,立即稍微倒车,退开后回头旋转找桶。
+    #[test]
+    fn wall_crash_backs_off_then_searches_again() {
+        let mut rig = wall_rig();
+        rig.track.start();
+        let now = Instant::now();
+        let len = no_bucket_frame().len();
+        // 先动起来:画面大变 → 起步完成。
+        let dark: Vec<u8> = vec![60; len];
+        let bright: Vec<u8> = vec![180; len];
+        rig.step(&dark, now);
+        rig.step(&bright, now + Duration::from_millis(60));
+        assert!(rig.track.wall.ever_moved);
+
+        // 持续静止:超过 wall_crash_ms → 撞墙 → WallEscape。
+        let crash = config::get().bucket.wall_crash_ms;
+        let mut t = now + Duration::from_millis(120);
+        let mut t_escape = None;
+        for _ in 0..(crash / 60 + 40) {
+            rig.step(&no_bucket_frame(), t);
+            if matches!(rig.track.phase(), BucketPhase::WallEscape { .. }) {
+                t_escape = Some(t);
+                break;
+            }
+            t += Duration::from_millis(60);
+        }
+        let t_escape = t_escape.expect("动过之后再长时间静止应判撞墙");
+        assert!(
+            t_escape - now >= Duration::from_millis(crash),
+            "静止不够久不该判撞墙"
+        );
+        let (l, r) = rig.motor.last_pwm.expect("撞墙后应下发倒车");
+        assert!(l < 0 && l == r, "应直线倒车,实得 L={l} R={r}");
+
+        // 倒满 wall_backoff_ms → 回到找桶旋转。
+        let back = config::get().bucket.wall_backoff_ms;
+        rig.step(&no_bucket_frame(), t_escape + Duration::from_millis(back));
+        assert!(
+            matches!(rig.track.phase(), BucketPhase::Find),
+            "退开后回头找桶"
+        );
+        assert!(
+            rig.track.wall.ever_moved,
+            "倒车证明车能动,起步记忆保留:再被挡住不必重新等起步"
+        );
+        // 新一轮找桶(下一颗球)从零开始,起步保护恢复。
+        rig.track.start();
+        assert!(!rig.track.wall.ever_moved);
+    }
+
+    /// 桶在面前时停车是正常的(确认驻留、制动区):静止再久也不判撞墙。
+    #[test]
+    fn no_wall_crash_while_the_bucket_is_in_front() {
+        let mut rig = wall_rig();
+        rig.track.start();
+        let now = Instant::now();
+        let frame = small_bucket_frame();
+        let mut t = now;
+        for _ in 0..70 {
+            rig.step(&frame, t);
+            assert!(
+                !matches!(rig.track.phase(), BucketPhase::WallEscape { .. }),
+                "桶在面前,停车不算撞墙"
+            );
+            t += Duration::from_millis(60);
+        }
+        assert!(
+            matches!(rig.track.phase(), BucketPhase::Approaching),
+            "3 帧确认后应进入趋近"
+        );
+    }
+
+    /// 拿不到画面(帧损坏)时静止计时清零:别拿旧数据判撞墙。
+    #[test]
+    fn wall_crash_clock_resets_when_frames_are_unreadable() {
+        let now = Instant::now();
+        let gray = no_bucket_frame();
+        let mut wall = WallCrash::default();
+        wall.step(Some((&gray, 640, 480)), now);
+        assert!(
+            wall.step(Some((&gray, 640, 480)), now + Duration::from_millis(60))
+                .is_some(),
+            "画面没变 → 在计静止"
+        );
+        // 拿不到帧:证据不足,计时清零。
+        assert_eq!(wall.step(None, now + Duration::from_millis(120)), None);
+        assert_eq!(
+            wall.step(Some((&gray, 640, 480)), now + Duration::from_millis(180)),
+            Some(Duration::from_millis(0)),
+            "静止应从缺帧之后重新计"
+        );
+        // 帧太短读不出画面,同样清零。
+        let broken = vec![0u8; 10];
+        assert_eq!(
+            wall.step(Some((&broken, 640, 480)), now + Duration::from_millis(240)),
+            None
+        );
+        assert_eq!(
+            wall.step(Some((&gray, 640, 480)), now + Duration::from_millis(300)),
+            Some(Duration::from_millis(0)),
+            "静止应从坏帧之后重新计"
+        );
     }
 }

@@ -26,9 +26,11 @@ chase_mid_area = 0.13         # 中/近分级面积阈值(提前减至近距慢�
 chase_speed_far = 52          # 远处接近速度
 chase_speed_mid = 44          # 中处接近速度
 chase_speed_near = 40         # 近处接近速度(不低于底盘静摩擦下限)
-idle_speed = 42               # 丢球后原地慢转搜索速度(搜索第一圈:两轮对转)
+# chase_speed_scale = 60      # (可选)往球走的远、中距段专用的 PWM 满量程缩放(%);不写则沿用 [motor] speed_scale。近距档(最后一段)、下爪对准、后退、搜索不受影响
+idle_speed = 42               # 丢球后原地慢转搜索速度(搜索第一圈:两轮对转)。只比静摩擦下限高一点,调大一点就快很多;快到认不出一圈时看 search_lap_min_ms
 search_slow_speed = 42        # 搜索转完一圈还没找到球:下一圈起改为绕内侧轮转(内侧轮停住、只转外侧轮),这是外侧轮的速度;整体转速约为第一圈的一半
 search_lap_max_ms = 6000      # 兜底:搜了这么久还认不出"转完了一圈"(对着白墙/空地),也按一圈算并放慢
+search_lap_min_ms = 1500      # 起手后这么久之内不认"转完了一圈";第一圈转得比这还快时要调小,否则要等到第二圈才认
 backward_speed = 46           # 太近时的后退速度
 turn_reverse = false           # 全局转向极性:轮子通道与物理左右反接时置 true,同时纠正追球/搜索/追桶(正常接线用 false;抓取盲转方向看 grab_turn_direction)
 crawl_speed = 46               # 追球被静摩擦卡住时的温和助推下限(0 = 禁用)
@@ -111,6 +113,13 @@ brake_ms = 200                 # 放球前硬刹时长(低速靠桶后短刹停�
 deposit_ms = 950               # 松爪放球最长等待(运动走完一半后开始轮询 #002PRAD!,张开到 ≥open-15° 即刻提前抬臂)
 home_ms = 900                  # 倒车后机械臂回待抓位的最长等待(运动走完一半后开始轮询 #001PRAD!,到位即刻合爪收工)
 deposit_backoff_ms = 300       # 松爪放球后先保持持球位、张爪直线倒这一段退出桶沿,退完再抬臂归位、合爪;0 = 不退(臂在桶口原地回位)
+avoid_balls = true            # 持球去找桶的路上绕开其他球(趋近时多跑一遍网球识别);false = 关掉
+avoid_clearance_cm = 18       # 绕行时车身中线离球心至少这么远(厘米)
+avoid_hold_ms = 350           # 球并到车头旁、从画面里消失后,照原指令再直走这么久才回头对准桶
+avoid_max_ms = 4000           # 单次绕行上限:超过就放弃并照常对准桶,这么久之内不再理球
+wall_escape = true            # 撞墙脱困:找桶旋转被挡住时先倒车一小段再回头旋转找桶;false = 关掉
+wall_crash_ms = 2000          # 连续静止多久(毫秒)判为撞墙
+wall_backoff_ms = 400         # 脱困倒车的时长(毫秒)
 
 # ── 电机映射:PWM 缩放与死区下限(ppr/pwm_freq 随 CMD_CONFIG 下发) ──
 [motor]

@@ -141,8 +141,30 @@ restart the program — no rebuild needed.
   - Watch the `[search]` log lines: `full turn done ... -> slow turn about the inner
     wheel` (lap recognised, with the measured lap time), `no full turn recognised within
     ...` (fallback timer), `slow turn stalled ... -> back to spinning in place`.
+  - The first lap runs at `[chassis] idle_speed`. It sits just above the
+    static-friction floor, so a small step changes the spin rate a lot (42 is
+    27 % PWM, 48 is 29 %). Keep the lap inside what the lap recognition can
+    follow: about 140 px of image shift per frame. A lap shorter than `[chassis]
+    search_lap_min_ms` (1500 ms built in) is only recognised on its second
+    return, because only frames at least that old are compared; lower the key
+    (600 ms in `akars.toml`) so a fast first lap is recognised as soon as the
+    view comes back. Tune with the `full turn done ... (X.Xs)` line: raise
+    `idle_speed` while laps keep being recognised; `no full turn recognised`
+    while the car really is turning means it is too fast. The slow laps are not
+    affected (`search_slow_speed` is clamped to at most `idle_speed`).
   False positives after lowering the threshold (the car runs off after nothing) mean
   `conf_threshold` is too low; raise it again.
+- **The far and mid stages of the ball approach have their own PWM ceiling:
+  `[chassis] chase_speed_scale`.** Logical speeds stop at 100, so with
+  `[motor] speed_scale = 50` the far stage (`chase_speed_far = 86`) plus the
+  steering differential (`turn_pulse_speed_diff = 14`) already sits at that
+  ceiling and raising the numbers achieves nothing. While the ball's area ratio
+  is below `chase_mid_area` the chase is driven with the borrowed scale instead
+  (`Motor::scaled`, the same mechanism as `[bucket] approach_speed_scale`): at
+  60 the far stage goes from 44 % to 53 % PWM and the mid stage from 38 % to
+  46 %. The near stage — the last stretch up to the grab — the alignment
+  pulses, the reverse pulses and the search all keep the global scale, so the
+  final approach is unchanged. Leave the key out to inherit the motor scale.
 - `[grab] grab_turn_direction = "left" | "right"` sets the open-loop pre-grab turn
   side on its own, independent of `turn_reverse`. Because the claw sits off-center
   from the camera and that offset side varies with how the arm is mounted, different
@@ -195,6 +217,47 @@ restart the program — no rebuild needed.
   `[chassis] backward_speed`: a frame of slop does not matter and the camera loop
   keeps running. `0` disables the reverse; the arm then returns to its ready pose
   while the car is still at the bucket (the old behaviour).
+- **While carrying a ball the car steers around other balls on the way to the
+  bucket** (`[bucket] avoid_balls`, on by default). Only during the approach
+  phase does the main loop run the tennis detector on the same frame as the
+  bucket colour detection (so the approach loop runs at ~20 fps instead of
+  faster, and only while the car is driving). The obstacle is the nearest ball
+  that is confident, not too far away and not the carried one — the carried
+  ball sits at the bottom centre of the picture, large and cut off by the
+  bottom edge, which is also what any ball looks like once it is under the
+  claw, too late to avoid. A ball blocks the path when its horizontal offset
+  from the bucket is smaller than the room the car needs: `avoid_clearance_cm`
+  (18 cm) turned into pixels from the ball's area (distance ≈ 7.3 cm / √area,
+  focal length ≈ 500 px). The car then aims at a point that far to the side of
+  the ball — on the bucket's side, so the detour is the short one — and drops
+  to the mid approach speed; driving at that point passes the ball at the set
+  clearance. When the ball has come alongside (area ≥ 0.10) or leaves the
+  picture, the car keeps the last command for `avoid_hold_ms` so the nose does
+  not swing back into it, then homes on the bucket again. Three guards: a
+  detour longer than `avoid_max_ms` is abandoned; a ball that fails to grow by
+  8 % within a second means the car is not really closing on it (typically the
+  carried ball taken for an obstacle) and that detour is abandoned too; after
+  either the car ignores balls for `avoid_max_ms`. The pixel geometry is an
+  estimate, so `avoid_clearance_cm` is the number to tune: raise it if the car
+  clips a ball, lower it if the detour is too wide. Log lines: `[bucket] avoid:
+  ball in the way ... -> passing on the left/right side`, `... ball passed ->
+  back to the bucket`, `... gave up (...)`.
+- **Wall-crash escape while searching for the bucket** (`[bucket] wall_escape`,
+  on by default). A search spin whose picture stops changing is normally static
+  friction and gets a break-away kick every ~1.3 s. But if the picture has been
+  still for `[bucket] wall_crash_ms` (2 s) **and** the car demonstrably moved
+  at some point during this search (the initial standstill of a fresh spin is
+  never treated as a wall — that is what the kicks are for) **and** no bucket
+  is in front, the car is pinned rather than stuck: it reverses straight for
+  `[bucket] wall_backoff_ms` (400 ms) at the break-away speed, then resumes the
+  search spin. The reverse itself counts as motion, so a car that gets pinned
+  again does not need a fresh grace period. Only the bucket search phase has
+  this; the ball chase keeps its kick loop (a wall there usually means the ball
+  is at the wall too, and pushing is the right move). A featureless scene can
+  still fool the stillness check into a needless back-off; the cost is half a
+  second of reversing. Log lines: `[bucket] wall crash: spinning but stuck for
+  X.Xs ... -> back off`, `wall escape: reversing ...`, `wall escape done ->
+  searching for the bucket again`.
   The hue window, the saturation/value floors and the chroma-plane fast reject behind
   each colour name are **not** in the file: they live in the preset table in
   `src/bucket.rs`, because a hand-tuned H/S/V window is exactly how you

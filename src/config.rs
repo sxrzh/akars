@@ -19,10 +19,10 @@ use crate::arm::{
 };
 use crate::bucket::{
     BUCKET_APPROACH_SPD, BUCKET_APPROACH_SPD_FAR, BUCKET_AREA_BRAKE, BUCKET_AREA_DEPOSIT,
-    BUCKET_BRAKE_MS, BUCKET_BRAKE_SPD,
-    BUCKET_CENTER_DEAD_ZONE, BUCKET_CONFIRM_CNT, BUCKET_DEPOSIT_BACKOFF_MS, BUCKET_DEPOSIT_MS,
-    BUCKET_HOME_MS, BUCKET_K_TURN, BUCKET_LOST_FRAMES, BUCKET_MAX_BIAS, BUCKET_MIN_AREA_FULLRES,
-    BUCKET_SEARCH_SPD,
+    BUCKET_AVOID_CLEARANCE_CM, BUCKET_AVOID_HOLD_MS, BUCKET_AVOID_MAX_MS, BUCKET_BRAKE_MS,
+    BUCKET_BRAKE_SPD, BUCKET_CENTER_DEAD_ZONE, BUCKET_CONFIRM_CNT, BUCKET_DEPOSIT_BACKOFF_MS,
+    BUCKET_DEPOSIT_MS, BUCKET_HOME_MS, BUCKET_K_TURN, BUCKET_LOST_FRAMES, BUCKET_MAX_BIAS,
+    BUCKET_MIN_AREA_FULLRES, BUCKET_SEARCH_SPD, BUCKET_WALL_BACKOFF_MS, BUCKET_WALL_CRASH_MS,
 };
 use crate::motor::MotorConfig;
 use crate::robot::{
@@ -32,8 +32,8 @@ use crate::robot::{
     GRAB_CLOSE_MS, GRAB_CONFIRM_MS, GRAB_HOME_MS, GRAB_HYSTERESIS_FRAC, GRAB_RELEASE_MS,
     GRAB_TURN_COUNT, GRAB_TURN_GAP_MS, GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX,
     LOST_GRACE_FRAMES, MARGIN_PROXIMITY_GAIN, PRE_GRAB_CLAW_CYCLES, PRE_GRAB_CLAW_HOLD_MS,
-    PROXIMITY_DAMP_MIN, REFERENCE_FRAME_WIDTH, SEARCH_LAP_MAX_MS, TURN_INPLACE_AREA,
-    TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
+    PROXIMITY_DAMP_MIN, REFERENCE_FRAME_WIDTH, SEARCH_LAP_MAX_MS, SEARCH_LAP_MIN_MS,
+    TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
     TURN_PULSE_SPEED_DIFF,
 };
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,12 @@ pub struct ChassisConfig {
     pub chase_speed_mid: i32,
     /// 近处接近速度(实测能推得动整车的最低档以上)。
     pub chase_speed_near: i32,
+    /// 追球远、中距段专用的 PWM 满量程缩放(百分比)。逻辑速度最大只能到 100,在全局
+    /// `[motor] speed_scale`(如 50%)下远距档加上修正差速正好顶到上限,光调大速度数字提不动;
+    /// 单独给远、中距段一个更大的缩放就能继续提速。只在面积比还没到 `chase_mid_area` 时
+    /// 生效:近距档、下爪对准、后退、搜索都还是全局缩放 —— 那些是按它标定的。
+    /// 缺省(不写)沿用全局缩放。
+    pub chase_speed_scale: Option<i32>,
     /// 丢球后原地慢转搜索的速度。
     pub idle_speed: i32,
     /// 太近时的后退速度。
@@ -99,6 +105,10 @@ pub struct ChassisConfig {
     /// 缺省等于 `idle_speed`:外侧轮照第一圈的速度转。实际值夹在 1 到 `idle_speed` 之间。
     /// 绕内侧轮转要是转不动(触发了脱困助推而第一圈没有),自动改回两轮对转。
     pub search_slow_speed: i32,
+    /// 搜索起手后这么久之内不认"转完一圈":只拿至少这么久之前的画面来比,免得把刚转开的
+    /// 画面当成转回来。第一圈转得比它还快时,认圈要等到第二圈转回来才发生 —— 第一圈提速后
+    /// 可以把它调小(不要低于几百毫秒:车起步那一下还没转开,画面和起手时几乎一样)。
+    pub search_lap_min_ms: u64,
     /// 搜索兜底:搜了这么久还没认出"转完一圈"(对着白墙、空地,画面没特征),也按一圈算并放慢。
     pub search_lap_max_ms: u64,
 }
@@ -124,11 +134,13 @@ impl Default for ChassisConfig {
             chase_speed_far: CHASE_SPEED_FAR,
             chase_speed_mid: CHASE_SPEED_MID,
             chase_speed_near: CHASE_SPEED_NEAR,
+            chase_speed_scale: None,
             idle_speed: IDLE_SPEED,
             backward_speed: BACKWARD_SPEED,
             turn_reverse: false,
             crawl_speed: CRAWL_SPEED,
             search_slow_speed: IDLE_SPEED,
+            search_lap_min_ms: SEARCH_LAP_MIN_MS,
             search_lap_max_ms: SEARCH_LAP_MAX_MS,
         }
     }
@@ -316,6 +328,23 @@ pub struct BucketConfig {
     /// 只求退开、不求停准,所以按帧推进即可(不是抓球那个跑满墙钟的后退脉冲)。
     /// 0 = 不退(机械臂在桶口原地回位)。速度沿用 `[chassis] backward_speed`。
     pub deposit_backoff_ms: u64,
+    /// 持球趋近桶时绕开路上的其他球(不绕的话车会一路推着它们走到桶边)。
+    pub avoid_balls: bool,
+    /// 绕行时车身中线离挡道球心至少多远(厘米)。越大让得越开,也绕得越远。
+    pub avoid_clearance_cm: f32,
+    /// 挡道的球从画面里消失(已经并到车头旁边)之后,照原指令再直走这么久才回头对准桶:
+    /// 车头刚到球旁边就转回去,车头会扫到它。
+    pub avoid_hold_ms: u64,
+    /// 单次绕行的时长上限:过了还没绕过去(多半是把别的东西认成了球,或者球并不在靠近),
+    /// 就放弃这一次,照常对准桶,并有一段时间不再理球。
+    pub avoid_max_ms: u64,
+    /// 撞墙脱困:找桶旋转被挡住(画面持续静止、这一轮找桶里确实转过、面前没有桶)时,
+    /// 先倒车一小段再回头旋转找桶。
+    pub wall_escape: bool,
+    /// 连续静止多久(毫秒)判为撞墙。静摩擦助推约每 1.3s 一次,这段时间里已试过仍无效。
+    pub wall_crash_ms: u64,
+    /// 脱困倒车的时长(毫秒)。
+    pub wall_backoff_ms: u64,
 }
 
 impl Default for BucketConfig {
@@ -341,6 +370,13 @@ impl Default for BucketConfig {
             deposit_ms: BUCKET_DEPOSIT_MS,
             home_ms: BUCKET_HOME_MS,
             deposit_backoff_ms: BUCKET_DEPOSIT_BACKOFF_MS,
+            avoid_balls: true,
+            avoid_clearance_cm: BUCKET_AVOID_CLEARANCE_CM,
+            avoid_hold_ms: BUCKET_AVOID_HOLD_MS,
+            avoid_max_ms: BUCKET_AVOID_MAX_MS,
+            wall_escape: true,
+            wall_crash_ms: BUCKET_WALL_CRASH_MS,
+            wall_backoff_ms: BUCKET_WALL_BACKOFF_MS,
         }
     }
 }
@@ -534,8 +570,8 @@ pub fn load(path: &Path) -> Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{BucketColor, BucketConfig, BucketSearchDirection, Config, GrabTurnDirection, get};
-    use crate::robot::{CONFIDENT_SCORE, SEARCH_LAP_MAX_MS};
+    use super::{get, BucketColor, BucketConfig, BucketSearchDirection, Config, GrabTurnDirection};
+    use crate::robot::{CONFIDENT_SCORE, SEARCH_LAP_MAX_MS, SEARCH_LAP_MIN_MS};
 
     /// 缺省字段回退到内置默认,给出的字段生效。
     #[test]
@@ -894,5 +930,40 @@ turn_pulse_speed = 33
         assert_eq!(cfg.arm.grab_settle_pre_close_ms, 700);
         assert_eq!(cfg.arm.grab_settle_close_ms, 450);
         assert_eq!(cfg.arm.grab_settle_lift_ms, 550);
+    }
+
+    /// 追球专用 PWM 缩放、搜索最短一圈、持球避让:缺省值与配置覆盖。
+    #[test]
+    fn speed_and_avoidance_keys_parse_and_default() {
+        let def = Config::default();
+        assert_eq!(
+            def.chassis.chase_speed_scale, None,
+            "不写 = 沿用电机全局缩放"
+        );
+        assert_eq!(def.chassis.search_lap_min_ms, SEARCH_LAP_MIN_MS);
+        assert!(def.bucket.avoid_balls);
+        assert_eq!(def.bucket.avoid_clearance_cm, 18.0);
+        assert_eq!(def.bucket.avoid_hold_ms, 350);
+        assert_eq!(def.bucket.avoid_max_ms, 4000);
+        assert!(def.bucket.wall_escape);
+        assert_eq!(def.bucket.wall_crash_ms, 2000);
+        assert_eq!(def.bucket.wall_backoff_ms, 400);
+
+        let cfg: Config = toml::from_str(
+            "[chassis]\nchase_speed_scale = 70\nsearch_lap_min_ms = 600\n\
+             [bucket]\navoid_balls = false\navoid_clearance_cm = 22.5\n\
+             avoid_hold_ms = 500\navoid_max_ms = 3000\n\
+             wall_escape = false\nwall_crash_ms = 1500\nwall_backoff_ms = 250\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.chassis.chase_speed_scale, Some(70));
+        assert_eq!(cfg.chassis.search_lap_min_ms, 600);
+        assert!(!cfg.bucket.avoid_balls);
+        assert_eq!(cfg.bucket.avoid_clearance_cm, 22.5);
+        assert_eq!(cfg.bucket.avoid_hold_ms, 500);
+        assert_eq!(cfg.bucket.avoid_max_ms, 3000);
+        assert!(!cfg.bucket.wall_escape);
+        assert_eq!(cfg.bucket.wall_crash_ms, 1500);
+        assert_eq!(cfg.bucket.wall_backoff_ms, 250);
     }
 }

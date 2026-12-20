@@ -3,7 +3,7 @@ use crate::bucket::{
     self, BREAKAWAY_TARGET_PWM, BucketOutcome, ColumnProfile, LumaSnapshot, MotionStallKick,
     STALL_COOLDOWN_MS, STALL_KICK_MS, STALL_LUMA_DIFF_THRESH,
 };
-use crate::camera::UsbCamera;
+use crate::camera::{CameraFrame, UsbCamera};
 use crate::config;
 use crate::detector::Detection;
 use crate::image_bridge;
@@ -137,14 +137,15 @@ impl Default for SearchLap {
 impl SearchLap {
     /// 推进搜索的一帧,返回这一帧有没有判定转完第一圈。
     ///
-    /// 车原地转时画面横向平移:当前画面若与至少 [`SEARCH_LAP_MIN_MS`] 之前的某一帧平移对得上
-    /// (见 [`SearchLap::revisited`]),就是转完了一圈。比的是这一圈里记下的每一帧,而不只是
+    /// 车原地转时画面横向平移:当前画面若与至少 `min_lap`(配置 `search_lap_min_ms`)之前的
+    /// 某一帧平移对得上(见 [`SearchLap::revisited`]),就是转完了一圈。比的是这一圈里记下的每一帧,而不只是
     /// 起手那一帧 —— 常速旋转一帧横移几十像素,转回来时不一定正好有一帧落在起手的朝向上。
     /// 画面始终对不上(白墙、空地)或拿不到像素时,超过 `max_lap` 也按一圈算,免得一直常速转。
     fn step(
         &mut self,
         frame: Option<(&[u8], i32, i32)>,
         now: Instant,
+        min_lap: Duration,
         max_lap: Duration,
     ) -> LapOutcome {
         let started = *self.started.get_or_insert(now);
@@ -161,7 +162,7 @@ impl SearchLap {
             };
             self.prev_luma = luma;
             if let Some(profile) = ColumnProfile::capture(pixels, w, h) {
-                if moving && self.revisited(&profile, elapsed) {
+                if moving && self.revisited(&profile, elapsed, min_lap) {
                     outcome = LapOutcome::ViewReturned;
                 }
                 // 记满(帧率高于约 21fps)就挤掉最旧的一帧;这时离兜底时长也快到了。
@@ -183,10 +184,9 @@ impl SearchLap {
         outcome
     }
 
-    /// 当前画面(`cur`,距起手 `elapsed`)是否与“至少 [`SEARCH_LAP_MIN_MS`] 之前”连续两帧的
-    /// 画面对得上。转速不变时,转回同一朝向的前后两帧会依次对上之前的前后两帧;碰巧相似的
+    /// 当前画面(`cur`,距起手 `elapsed`)是否与“至少 `min_lap` 之前”连续两帧的画面对得上。转速不变时,转回同一朝向的前后两帧会依次对上之前的前后两帧;碰巧相似的
     /// 孤立画面过不了这一关。
-    fn revisited(&self, cur: &ColumnProfile, elapsed: Duration) -> bool {
+    fn revisited(&self, cur: &ColumnProfile, elapsed: Duration, min_lap: Duration) -> bool {
         if cur.spread() < LAP_MIN_SPREAD {
             return false;
         }
@@ -196,7 +196,6 @@ impl SearchLap {
         if prev.spread() < LAP_MIN_SPREAD {
             return false;
         }
-        let min_lap = Duration::from_millis(SEARCH_LAP_MIN_MS);
         self.seen[..self.seen_len]
             .windows(2)
             // 按时间有序:较旧的那帧不够 `min_lap` 老,后面的更不够。
@@ -599,7 +598,7 @@ pub(crate) const LOST_GRACE_FRAMES: i32 = 8;
 // `search_wheels`),转速约减半,而外侧轮的负载与两轮对转时相同。
 /// 起手后这么久之内不判定“转完一圈”:只有至少这么久之前的画面才拿来比,免得把刚转开的
 /// 画面当成转回来。
-const SEARCH_LAP_MIN_MS: u64 = 1500;
+pub(crate) const SEARCH_LAP_MIN_MS: u64 = 1500;
 /// 兜底:搜了这么久还没认出转完一圈(白墙、空地,画面没特征),也按一圈算并放慢。
 pub(crate) const SEARCH_LAP_MAX_MS: u64 = 6000;
 /// 当前画面与旧画面平移对齐后的互相关不低于它才算“同一个朝向”。
@@ -647,6 +646,71 @@ pub fn install_signal_handlers() {
 
 extern "C" fn signal_handler(_: i32) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// 一帧的网球识别结果,连同各段耗时(打日志用)。
+struct FrameDetections {
+    detections: Vec<Detection>,
+    preprocess: Duration,
+    timing: InferTiming,
+}
+
+/// 对一帧跑网球识别(YUV 预处理 + TPU 推理)。追球每帧都跑;持球趋近桶时也跑,用来看路上
+/// 有没有别的球挡道(见 [`ball_obstacle`])。
+fn infer_balls(
+    model: &mut YoloModel,
+    input_buffer: &mut [u8],
+    input_format: ModelInputFormat,
+    frame: &CameraFrame,
+    inference: InferenceConfig,
+) -> Result<FrameDetections, String> {
+    let (model_w, model_h) = model.input_dimensions();
+    let image_w = frame.width as i32;
+    let image_h = frame.height as i32;
+    let started = Instant::now();
+    let prepped = match input_format {
+        ModelInputFormat::RgbPlanar => {
+            image_bridge::yuv422p_to_rgb_planar(&frame.pixels, input_buffer, model_w, model_h)
+                .map_err(|err| format!("YUV preprocess failed: {err}"))
+        }
+        ModelInputFormat::Yuv420Planar => image_bridge::yuv422p_to_yuv420p_scaled(
+            &frame.pixels,
+            input_buffer,
+            image_w,
+            image_h,
+            model_w,
+            model_h,
+        )
+        .map_err(|err| format!("YUV preprocess failed: {err}")),
+        ModelInputFormat::YuvNv12 => {
+            image_bridge::yuv422p_to_nv12(&frame.pixels, input_buffer, model_w, model_h)
+                .map_err(|err| format!("YUV preprocess failed: {err}"))
+        }
+        ModelInputFormat::YuvNv21 => {
+            image_bridge::yuv422p_to_nv21(&frame.pixels, input_buffer, model_w, model_h)
+                .map_err(|err| format!("YUV preprocess failed: {err}"))
+        }
+    };
+    prepped?;
+    let preprocess = started.elapsed();
+    let mut timing = InferTiming::default();
+    let result = match input_format {
+        ModelInputFormat::RgbPlanar => model.infer_rgb_planar_timed(
+            input_buffer,
+            image_w,
+            image_h,
+            inference,
+            Some(&mut timing),
+        ),
+        _ => model.infer_yuv420_timed(input_buffer, image_w, image_h, inference, Some(&mut timing)),
+    };
+    result
+        .map(|detections| FrameDetections {
+            detections,
+            preprocess,
+            timing,
+        })
+        .map_err(|err| format!("inference failed: {err}"))
 }
 
 pub fn stop_requested() -> bool {
@@ -702,6 +766,28 @@ pub fn run_tennis_hunter(
                 }
             };
             let capture_us = bucket_start.elapsed().as_micros() as i64;
+            // 朝桶开的路上才看有没有别的球挡道:要跑一遍网球识别,别的阶段不花这个时间。
+            let obstacle = if robot.bucket.drives_toward_bucket() {
+                match infer_balls(
+                    &mut model,
+                    &mut input_buffer,
+                    input_format,
+                    &frame,
+                    config.inference,
+                ) {
+                    Ok(inference) => ball_obstacle(
+                        &inference.detections,
+                        frame.width as i32,
+                        frame.height as i32,
+                    ),
+                    Err(err) => {
+                        eprintln!("[bucket] ball detection failed: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let control_start = Instant::now();
             let outcome = robot.bucket.step(
                 bucket::FrameView {
@@ -710,6 +796,7 @@ pub fn run_tennis_hunter(
                     height: frame.height as i32,
                     planar: crate::camera::PlanarFormat::I422,
                 },
+                obstacle,
                 &mut motor,
                 &mut arm,
                 Instant::now(),
@@ -763,72 +850,31 @@ pub fn run_tennis_hunter(
         };
         let capture_us = capture_start.elapsed().as_micros() as i64;
 
-        let preprocess_start = Instant::now();
-        let preprocess_result = match input_format {
-            ModelInputFormat::RgbPlanar => image_bridge::yuv422p_to_rgb_planar(
-                &frame.pixels,
-                &mut input_buffer,
-                model_w,
-                model_h,
-            ),
-            ModelInputFormat::Yuv420Planar => image_bridge::yuv422p_to_yuv420p_scaled(
-                &frame.pixels,
-                &mut input_buffer,
-                frame.width as i32,
-                frame.height as i32,
-                model_w,
-                model_h,
-            ),
-            ModelInputFormat::YuvNv12 => {
-                image_bridge::yuv422p_to_nv12(&frame.pixels, &mut input_buffer, model_w, model_h)
-            }
-            ModelInputFormat::YuvNv21 => {
-                image_bridge::yuv422p_to_nv21(&frame.pixels, &mut input_buffer, model_w, model_h)
-            }
-        };
-        if let Err(err) = preprocess_result {
-            eprintln!("[pre] YUV preprocess failed: {err}");
-            continue;
-        }
-        let preprocess_us = preprocess_start.elapsed().as_micros() as i64;
-
-        let image_w = frame.width as i32;
-        let image_h = frame.height as i32;
-        let mut timing = InferTiming::default();
-        let inference_result = match input_format {
-            ModelInputFormat::RgbPlanar => model.infer_rgb_planar_timed(
-                &input_buffer,
-                image_w,
-                image_h,
-                config.inference,
-                Some(&mut timing),
-            ),
-            ModelInputFormat::Yuv420Planar
-            | ModelInputFormat::YuvNv12
-            | ModelInputFormat::YuvNv21 => model.infer_yuv420_timed(
-                &input_buffer,
-                image_w,
-                image_h,
-                config.inference,
-                Some(&mut timing),
-            ),
-        };
-
-        let detections = match inference_result {
-            Ok(detections) => detections,
+        let inference = match infer_balls(
+            &mut model,
+            &mut input_buffer,
+            input_format,
+            &frame,
+            config.inference,
+        ) {
+            Ok(inference) => inference,
             Err(err) => {
-                eprintln!("[detect] inference failed: {err}");
+                eprintln!("[detect] {err}");
                 continue;
             }
         };
-
+        let image_w = frame.width as i32;
+        let image_h = frame.height as i32;
+        let detections = inference.detections;
+        let preprocess_us = inference.preprocess.as_micros() as i64;
+        let timing = inference.timing;
         eprintln!(
             "[time] frame={} capture={:.1} pre={:.1} fwd={:.1} post={:.1} ms",
             frame_idx,
             capture_us as f32 / 1000.0,
-            preprocess_us as f32 / 1000.0,
-            timing.forward_us as f32 / 1000.0,
-            timing.postprocess_us as f32 / 1000.0,
+            inference.preprocess.as_secs_f32() * 1000.0,
+            inference.timing.forward_us as f32 / 1000.0,
+            inference.timing.postprocess_us as f32 / 1000.0,
         );
 
         let control_start = Instant::now();
@@ -945,6 +991,32 @@ fn ball_area_ratio(best: &Detection, image_w: i32, image_h: i32) -> f32 {
     (best.bbox.w * best.bbox.h) / image_area
 }
 
+/// 持球趋近桶时,路上离车最近的那颗挡道球(面积比最大)。爪里那颗不算:它一直在画面底部
+/// 正中、又大、框底贴着画面底边;已经到了爪下的球(20cm 内)也是这个样子,但那时既让不开
+/// 也不必让了。只认置信度够的检测,免得噪声让车平白绕一下。
+pub(crate) fn ball_obstacle(
+    detections: &[Detection],
+    image_w: i32,
+    image_h: i32,
+) -> Option<bucket::BallObstacle> {
+    let own_area = config::get().grab.grab_area * bucket::OWN_BALL_AREA_FRAC;
+    let mut nearest: Option<(f32, i32)> = None;
+    for d in detections.iter().filter(|d| d.score >= CONFIDENT_SCORE) {
+        let area = ball_area_ratio(d, image_w, image_h);
+        let centred = (d.bbox.x - image_w as f32 / 2.0).abs()
+            <= image_w as f32 * bucket::OWN_BALL_CENTER_FRAC;
+        let own = d.bbox.y + d.bbox.h / 2.0 >= image_h as f32 * bucket::OWN_BALL_BOTTOM_FRAC
+            || (area >= own_area && centred);
+        if own || area < bucket::OBSTACLE_MIN_AREA {
+            continue;
+        }
+        if nearest.is_none_or(|(seen, _)| area > seen) {
+            nearest = Some((area, d.bbox.x.round() as i32));
+        }
+    }
+    nearest.map(|(area_ratio, cx)| bucket::BallObstacle { area_ratio, cx })
+}
+
 /// 球框底边是否已贴出画面底边(球出镜头)。触球近距离下框底碰到画面边缘,
 /// 面积被裁剪后不再满足 1/z²,距离读数失真且只能单调偏大,是"贴脸"的硬信号。
 /// 两路信号取并:①框底贴到画面底边余量线;②框被削矮(w−h 超过长宽差阈值,
@@ -1046,12 +1118,13 @@ fn handle_detections(
             robot.status = RobotStatus::ChaseTennis;
             robot.chase_stall.reset();
             let now = Instant::now();
+            let min_lap = Duration::from_millis(cfg.chassis.search_lap_min_ms);
             let max_lap = Duration::from_millis(cfg.chassis.search_lap_max_ms);
             let searched = robot
                 .search_lap
                 .started
                 .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
-            match robot.search_lap.step(frame_pixels, now, max_lap) {
+            match robot.search_lap.step(frame_pixels, now, min_lap, max_lap) {
                 LapOutcome::ViewReturned => eprintln!(
                     "[search] full turn done without a ball ({searched:.1}s) -> slow turn about the inner wheel"
                 ),
@@ -1274,6 +1347,7 @@ fn handle_detections(
         centered,
         robot,
         motor,
+        chase_pwm_scale(robot.gate.ema, &cfg.chassis, motor),
     );
     Some(offset)
 }
@@ -1282,8 +1356,57 @@ fn handle_detections(
 /// - **Straight**:两轮同值 → 严格直线走,一个差速都不给;
 /// - **Correcting**:跑偏了,发一个定幅值的修正脉冲,时长正比于偏差;
 /// - **Settling**:脉冲后静置,只走直线,等转动惯性停稳再回去评估(相位裕度)。
+/// 追球远、中距段用的 PWM 满量程缩放(见 [`servo_step`]):`[chassis] chase_speed_scale` 给了
+/// 正数、且面积比还没到 `chase_mid_area`(近距档)时用它,否则沿用电机全局缩放。
+fn chase_pwm_scale(area_ratio: f32, chassis: &config::ChassisConfig, motor: &Motor) -> i32 {
+    match chassis.chase_speed_scale {
+        Some(scale) if scale > 0 && area_ratio < chassis.chase_mid_area => scale.clamp(1, 100),
+        _ => motor.speed_scale(),
+    }
+}
+
+/// 每帧一次的转向决策,三个阶段:
+/// - **Straight**:两轮同值 → 严格直线走,一个差速都不给;
+/// - **Correcting**:跑偏了,发一个定幅值的修正脉冲,时长正比于偏差;
+/// - **Settling**:脉冲后静置,只走直线,等转动惯性停稳再回去评估(相位裕度)。
+///
+/// 远、中距段按 `pwm_scale` 放大输出(见 [`chase_pwm_scale`]):逻辑速度最大只能到 100,在
+/// 全局缩放下远距档加上修正差速正好顶到上限,光调大速度数字提不动。近距档和下爪对准段
+/// 传进来的是电机全局缩放,和原来一模一样。
 #[allow(clippy::too_many_arguments)]
 fn servo_step(
+    offset: i32,
+    prev_offset: Option<i32>,
+    frame_pixels: Option<(&[u8], i32, i32)>,
+    image_w: i32,
+    area_ratio: f32,
+    engaged: bool,
+    centered: bool,
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    pwm_scale: i32,
+) {
+    if pwm_scale == motor.speed_scale() {
+        servo_step_at_scale(
+            offset, prev_offset, frame_pixels, image_w, area_ratio, engaged, centered, robot, motor,
+        );
+    } else {
+        servo_step_at_scale(
+            offset,
+            prev_offset,
+            frame_pixels,
+            image_w,
+            area_ratio,
+            engaged,
+            centered,
+            robot,
+            &mut motor.scaled(pwm_scale),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn servo_step_at_scale(
     offset: i32,
     prev_offset: Option<i32>,
     frame_pixels: Option<(&[u8], i32, i32)>,
@@ -2302,27 +2425,25 @@ fn sleep_us(us: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKOFF_DISCARD_FRAMES, BACKOFF_SETTLE_MAX_MS, BackoffNext, CHASE_SPEED_FAR,
-        CHASE_SPEED_MID, CHASE_SPEED_NEAR, CLAW_SERVO_ID, CLIPPED_ENGAGE_RATIO,
-        CORRECT_SETTLE_MS,
+        adjust_dir, advance_grab, advance_steer_phase, approach_speed, backoff_next,
+        ball_area_ratio, ball_bottom_clipped, ball_obstacle, begin_backoff, best_ball,
+        blind_turn_plan, blind_turn_sequence, brake_scale, chase_pwm_scale, confirm_weak_candidate,
+        dist_proxy, drive_for, engaged_align_boosted, finish_grab, grab_band, grab_turn_wheels,
+        handle_detections, plan_grab_distance, plan_next_adjust, proximity_center_margin, pulse_ms,
+        relaxed_grab_margin, scaled_center_margin, scaled_px, search_command, search_wheels,
+        servo_step, should_startup_claw_cycles, slow_turn_speed, standby_pose, start_grab,
+        steer_turn, straight_forward, turn_amplitude, turn_forward_bias, update_stall_kick,
+        BackoffNext, GrabGate, GrabPhase, LapOutcome, RobotState, RobotStatus, SearchLap,
+        SteerPhase, TurnStep, BACKOFF_DISCARD_FRAMES, BACKOFF_SETTLE_MAX_MS, CHASE_SPEED_FAR,
+        CHASE_SPEED_MID, CHASE_SPEED_NEAR, CLAW_SERVO_ID, CLIPPED_ENGAGE_RATIO, CORRECT_SETTLE_MS,
         ENGAGED_ALIGN_BOOST_PULSE_MS, ENGAGED_ALIGN_MIN_PULSE_MS, GRAB_ADJUST_MAX_MS,
         GRAB_ADJUST_MIN_MS, GRAB_ADJUST_MS, GRAB_ALIGN_ESCALATE_MS, GRAB_ALIGN_TIMEOUT_MS,
-        GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GrabGate, GrabPhase, LANE_BREAK_PX, LapOutcome,
-        NO_RECENT_CANDIDATE, RobotState, RobotStatus, SEARCH_LAP_MAX_MS, SEARCH_LAP_MIN_MS,
-        STALL_COOLDOWN_MS, STALL_FRAMES_TRIGGER, STALL_KICK_MS, SearchLap, SteerPhase,
+        GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, LANE_BREAK_PX, NO_RECENT_CANDIDATE, SEARCH_LAP_MAX_MS,
+        SEARCH_LAP_MIN_MS, STALL_COOLDOWN_MS, STALL_FRAMES_TRIGGER, STALL_KICK_MS,
         TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS,
-        TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF, TurnStep, adjust_dir, advance_grab,
-        advance_steer_phase, approach_speed, backoff_next, ball_area_ratio,
-        ball_bottom_clipped, begin_backoff, best_ball, blind_turn_plan, blind_turn_sequence,
-        brake_scale, confirm_weak_candidate, dist_proxy, drive_for, engaged_align_boosted,
-        finish_grab, grab_band, grab_turn_wheels, handle_detections, plan_grab_distance,
-        plan_next_adjust, proximity_center_margin, pulse_ms, relaxed_grab_margin,
-        scaled_center_margin, scaled_px, search_command, search_wheels,
-        should_startup_claw_cycles, slow_turn_speed, standby_pose, start_grab, steer_turn,
-        straight_forward,
-        turn_amplitude, turn_forward_bias, update_stall_kick,
+        TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
     };
-    use crate::arm::{Arm, GrabVerdict, angle_to_pulse, format_move_command};
+    use crate::arm::{angle_to_pulse, format_move_command, Arm, GrabVerdict};
     use crate::bucket::MotionStallKick;
     use crate::config::{self, GrabTurnDirection};
     use crate::detector::{Box2d, Detection};
@@ -4215,6 +4336,7 @@ mod tests {
     #[test]
     fn search_lap_counts_a_turn_when_the_view_returns() {
         let pan = panorama();
+        let min_lap = Duration::from_millis(SEARCH_LAP_MIN_MS);
         let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
         let t0 = Instant::now();
         let mut lap = SearchLap::default();
@@ -4222,7 +4344,12 @@ mod tests {
         let mut detected = None;
         for k in 0..lap_frames + 6 {
             let frame = search_frame(&pan, k as usize);
-            let outcome = lap.step(Some((&frame, 640, PAN_H as i32)), pan_at(t0, k), max_lap);
+            let outcome = lap.step(
+                Some((&frame, 640, PAN_H as i32)),
+                pan_at(t0, k),
+                min_lap,
+                max_lap,
+            );
             assert_ne!(outcome, LapOutcome::TimedOut, "第 {k} 帧远没到兜底时长");
             if outcome == LapOutcome::ViewReturned {
                 detected = Some(k);
@@ -4246,6 +4373,7 @@ mod tests {
             lap.step(
                 Some((&frame, 640, PAN_H as i32)),
                 pan_at(t0, k + 1),
+                min_lap,
                 max_lap
             ),
             LapOutcome::None,
@@ -4257,6 +4385,7 @@ mod tests {
     #[test]
     fn search_lap_ignores_a_single_look_alike_frame() {
         let pan = panorama();
+        let min_lap = Duration::from_millis(SEARCH_LAP_MIN_MS);
         let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
         let t0 = Instant::now();
         let mut lap = SearchLap::default();
@@ -4266,6 +4395,7 @@ mod tests {
             let outcome = lap.step(
                 Some((&frame, 640, PAN_H as i32)),
                 pan_at(t0, k as u64),
+                min_lap,
                 max_lap,
             );
             assert_eq!(outcome, LapOutcome::None);
@@ -4276,6 +4406,7 @@ mod tests {
             lap.step(
                 Some((&look_alike, 640, PAN_H as i32)),
                 pan_at(t0, n as u64),
+                min_lap,
                 max_lap
             ),
             LapOutcome::None,
@@ -4288,6 +4419,7 @@ mod tests {
             lap.step(
                 Some((&next, 640, PAN_H as i32)),
                 pan_at(t0, n as u64 + 1),
+                min_lap,
                 max_lap
             ),
             LapOutcome::ViewReturned
@@ -4301,20 +4433,31 @@ mod tests {
     fn search_lap_falls_back_to_time_when_the_car_is_stuck() {
         let pan = panorama();
         let frame = search_frame(&pan, 0);
+        let min_lap = Duration::from_millis(SEARCH_LAP_MIN_MS);
         let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
         let t0 = Instant::now();
         let mut lap = SearchLap::default();
         let frames = SEARCH_LAP_MAX_MS / FRAME_MS;
         for k in 0..frames {
             assert_eq!(
-                lap.step(Some((&frame, 640, PAN_H as i32)), pan_at(t0, k), max_lap),
+                lap.step(
+                    Some((&frame, 640, PAN_H as i32)),
+                    pan_at(t0, k),
+                    min_lap,
+                    max_lap
+                ),
                 LapOutcome::None,
                 "第 {k} 帧车没动,不能认圈"
             );
         }
         assert!(!lap.slow);
         assert_eq!(
-            lap.step(Some((&frame, 640, PAN_H as i32)), t0 + max_lap, max_lap),
+            lap.step(
+                Some((&frame, 640, PAN_H as i32)),
+                t0 + max_lap,
+                min_lap,
+                max_lap
+            ),
             LapOutcome::TimedOut
         );
         assert!(lap.slow);
@@ -4323,15 +4466,24 @@ mod tests {
     /// 拿不到画面像素的帧(取帧失败)同样按兜底时长认圈。
     #[test]
     fn search_lap_falls_back_to_time_without_pixels() {
+        let min_lap = Duration::from_millis(SEARCH_LAP_MIN_MS);
         let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
         let t0 = Instant::now();
         let mut lap = SearchLap::default();
-        assert_eq!(lap.step(None, t0, max_lap), LapOutcome::None);
+        assert_eq!(lap.step(None, t0, min_lap, max_lap), LapOutcome::None);
         assert_eq!(
-            lap.step(None, t0 + max_lap - Duration::from_millis(1), max_lap),
+            lap.step(
+                None,
+                t0 + max_lap - Duration::from_millis(1),
+                min_lap,
+                max_lap
+            ),
             LapOutcome::None
         );
-        assert_eq!(lap.step(None, t0 + max_lap, max_lap), LapOutcome::TimedOut);
+        assert_eq!(
+            lap.step(None, t0 + max_lap, min_lap, max_lap),
+            LapOutcome::TimedOut
+        );
         assert!(lap.slow);
     }
 
@@ -4529,5 +4681,135 @@ mod tests {
             "确凿看到球:下次丢球从常速第一圈扫起"
         );
         assert!(robot.search_lap.pivot_failed, "绕轮转转不动过:下次也不再试");
+    }
+
+    // ── 持球趋近时看路上的球 ─────────────────────────────────────────────
+
+    fn ball_at(x: f32, y: f32, w: f32, h: f32, score: f32) -> Detection {
+        Detection {
+            bbox: Box2d { x, y, w, h },
+            cls: 0,
+            score,
+            batch_idx: 0,
+        }
+    }
+
+    /// 持球趋近时挑路上的球:取最近的(面积最大)、置信度够的那颗。爪里那颗(画面底部正中、
+    /// 又大,框底贴着画面底边)和太远的都不算。
+    #[test]
+    fn ball_obstacle_is_the_nearest_ball_that_is_not_the_carried_one() {
+        let far = ball_at(100.0, 150.0, 30.0, 30.0, 0.9);
+        let near = ball_at(200.0, 150.0, 60.0, 60.0, 0.7);
+        let carried = ball_at(330.0, 330.0, 300.0, 90.0, 0.9); // 框底在画面外
+        let want = crate::bucket::BallObstacle {
+            area_ratio: 60.0 * 60.0 / (640.0 * 360.0),
+            cx: 200,
+        };
+        assert_eq!(ball_obstacle(&[carried, far, near], 640, 360), Some(want));
+        assert_eq!(ball_obstacle(&[carried], 640, 360), None, "只剩爪里那颗");
+
+        // 置信度不够、或者太远(1.5m 外)的不算。
+        let weak = ball_at(300.0, 150.0, 40.0, 40.0, 0.4);
+        let tiny = ball_at(300.0, 150.0, 10.0, 10.0, 0.9);
+        assert_eq!(ball_obstacle(&[weak, tiny], 640, 360), None);
+
+        // 又大又居中、框底没贴底(球被抬起来了一点):也是爪里那颗。同样大小偏在一边才是路上的球。
+        let lifted = ball_at(325.0, 190.0, 300.0, 250.0, 0.9); // 框底 315,离底边 45px
+        assert_eq!(ball_obstacle(&[lifted], 640, 360), None);
+        let beside = ball_at(80.0, 190.0, 300.0, 250.0, 0.9);
+        assert!(ball_obstacle(&[beside], 640, 360).is_some());
+    }
+
+    // ── 往球走:远、中距段放大 PWM 满量程 ─────────────────────────────────
+
+    /// 远、中距段用追球专用的 PWM 缩放;近距档(最后一段)和下爪对准段不动。
+    #[test]
+    fn chase_pwm_scale_applies_to_far_and_mid_only() {
+        let mut chassis = config::ChassisConfig::default(); // 远 < 0.15 ≤ 中 < 0.30
+        let motor = Motor::mock_with_scale(50, 22);
+        assert_eq!(
+            chase_pwm_scale(0.05, &chassis, &motor),
+            50,
+            "没配:沿用全局缩放"
+        );
+        chassis.chase_speed_scale = Some(60);
+        assert_eq!(chase_pwm_scale(0.05, &chassis, &motor), 60, "远距档放大");
+        assert_eq!(chase_pwm_scale(0.20, &chassis, &motor), 60, "中距档放大");
+        assert_eq!(chase_pwm_scale(0.35, &chassis, &motor), 50, "近距档原样");
+        assert_eq!(
+            chase_pwm_scale(chassis.chase_mid_area, &chassis, &motor),
+            50,
+            "刚进近距档就不再放大"
+        );
+        assert_eq!(
+            chase_pwm_scale(0.45, &chassis, &motor),
+            50,
+            "下爪对准段原样"
+        );
+        chassis.chase_speed_scale = Some(0);
+        assert_eq!(chase_pwm_scale(0.05, &chassis, &motor), 50, "0 = 不放大");
+        chassis.chase_speed_scale = Some(-3);
+        assert_eq!(chase_pwm_scale(0.05, &chassis, &motor), 50, "负数 = 不放大");
+        chassis.chase_speed_scale = Some(250);
+        assert_eq!(chase_pwm_scale(0.05, &chassis, &motor), 100, "最多 100%");
+    }
+
+    /// 远距段真按放大的缩放输出。
+    #[test]
+    fn servo_step_outputs_more_pwm_in_the_far_zone() {
+        let mut robot = RobotState::default();
+        let mut motor = Motor::mock_with_scale(50, 22);
+        // 缺省远距档速度 40 → 映射 52:全局缩放 50% 下是 26%,满量程放大到 60% 就是 31%。
+        servo_step(
+            0, None, None, 640, 0.05, false, true, &mut robot, &mut motor, 60,
+        );
+        assert_eq!(motor.last_pwm, Some((31, 31)));
+        servo_step(
+            0, None, None, 640, 0.05, false, true, &mut robot, &mut motor, 50,
+        );
+        assert_eq!(motor.last_pwm, Some((26, 26)), "换回全局缩放就是原来的输出");
+    }
+
+    // ── 搜索第一圈:最短一圈 ───────────────────────────────────────────────
+
+    /// 第一圈转得比 `search_lap_min_ms` 还快时:认圈只拿“至少这么久之前”的画面来比,所以要等
+    /// 第二圈转回来才认得出;把 `search_lap_min_ms` 调小,第一圈转回来就认。
+    #[test]
+    fn fast_first_lap_is_recognised_on_its_first_return_only_if_min_lap_allows() {
+        // 一帧横移 160px(实车常速是几十像素):一圈 25.6 帧 × 52ms ≈ 1.33s,比缺省的
+        // 最短一圈 1.5s 还短。
+        const FAST_STEP: usize = 160;
+        let pan = panorama();
+        let max_lap = Duration::from_millis(SEARCH_LAP_MAX_MS);
+        let lap_frames = PANORAMA_W / FAST_STEP;
+        let first_return = |min_lap: Duration| {
+            let mut lap = SearchLap::default();
+            let t0 = Instant::now();
+            for k in 0..3 * lap_frames {
+                let blur = if k < 3 { 0 } else { 8 };
+                let frame = pan_frame(&pan, k * FAST_STEP, blur);
+                let outcome = lap.step(
+                    Some((&frame, 640, PAN_H as i32)),
+                    pan_at(t0, k as u64),
+                    min_lap,
+                    max_lap,
+                );
+                if outcome == LapOutcome::ViewReturned {
+                    return k;
+                }
+                assert_ne!(outcome, LapOutcome::TimedOut, "第 {k} 帧远没到兜底时长");
+            }
+            panic!("三圈之内应认出一圈(一圈 {lap_frames} 帧)");
+        };
+        let soon = first_return(Duration::from_millis(600));
+        assert!(
+            (lap_frames - 2..=lap_frames + 3).contains(&soon),
+            "最短一圈 0.6s:第一圈转回来就认,实得第 {soon} 帧(一圈 {lap_frames} 帧)"
+        );
+        let late = first_return(Duration::from_millis(SEARCH_LAP_MIN_MS));
+        assert!(
+            (2 * lap_frames - 1..=2 * lap_frames + 4).contains(&late),
+            "最短一圈 1.5s:要等第二圈转回来才认,实得第 {late} 帧(一圈 {lap_frames} 帧)"
+        );
     }
 }
